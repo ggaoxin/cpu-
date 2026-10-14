@@ -1,11 +1,9 @@
-#FROM node:22-alpine AS builder
-FROM 192.168.152.88:32001/zp-dma/node:22-alpine AS builder
+FROM node:22-alpine AS builder
 WORKDIR /app
 COPY package*.json ./
 # playwright 仅为本地 e2e 测试依赖，镜像构建无需其浏览器二进制
 ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
-#RUN npm install
-RUN npm install --registry=http://192.168.152.88:30100/repository/npmrep/
+RUN npm install
 COPY . .
 # 公网网关（edu.itic-sci.com）把服务挂在 /dma/sem/ 下且只转发带该前缀的路径，
 # API 请求与页面路由的前缀需在构建期烘焙进产物；内网根路径访问由
@@ -13,8 +11,7 @@ COPY . .
 ARG PUBLIC_BASE=/dma/sem
 RUN npm run build -- --base=${PUBLIC_BASE}/
 
-#FROM nginx:1.27-alpine
-FROM 192.168.152.88:32001/zp-dma/nginx:1.27-alpine
+FROM nginx:1.27-alpine
 # 官方镜像启动时对 templates/*.template 做 envsubst 渲染到 conf.d，
 # 用于把运行期环境变量 NGINX_API_KEY 注入为后端要求的 X-API-Key 请求头
 COPY nginx.conf.template /etc/nginx/templates/default.conf.template
