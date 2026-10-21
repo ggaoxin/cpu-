@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import type { InputMode, ToolDefinition } from '../types'
-import { endpointFor, modesFor, pretty, requestPayloadFor, supportsVisualization } from '../utils/tooling'
+import { endpointFor, filterNonCitationLines, looksLikeNonCitationLine, modesFor, normalizeCitationLinebreaks, pretty, requestPayloadFor, stripReferenceSection, supportsVisualization } from '../utils/tooling'
 import { ApiRequestError, apiUrl, executeToolRequest, listCompatibleHistory, listDictionaries, listClusterCollections, listDocumentCollections, listSemanticResources, parseCitationMetadata, saveDictionary } from '../services/api'
 import { requirementInputsFor } from '../data/requirement-contracts'
 import { copyText } from '../utils/clipboard'
@@ -160,6 +160,9 @@ type UploadedFileItem = {
   parseId?: string
   parsedChars?: number
   parseError?: string
+  // 引用工具：解析文本（/files/parse 对 citation 工具回传），供前端自动提取引用句卡片
+  parsedText?: string
+  parsedYear?: string   // 解析抽取的发表年份（深度聚类元数据自动填充用）
   // 网络中断自动重试计数（2026-09-22 用户定稿：断网 10 秒窗口 × 3 次重试）
   netRetries?: number
 }
@@ -179,18 +182,120 @@ const batchTexts = reactive<BatchTextItem[]>([])
 const citationBatchItems = reactive<CitationBatchItem[]>([])
 const uploadedFiles = reactive<UploadedFileItem[]>([])
 let batchItemSequence = 0
-const form = reactive({ projectName: '', documentTitle: '', text: '', batchText: '', language: '自动识别', domain: '自动识别', threshold: '0.75', outputFormat: 'JSON', clusterDimension: 'technology', algorithm: 'auto', clusterCount: '', historyId: '', topic: '' })
+const form = reactive({ projectName: '', documentTitle: '', text: '', batchText: '', language: '自动识别', domain: '自动识别', threshold: 'auto', outputFormat: 'JSON', clusterDimension: 'technology', algorithm: 'auto', clusterCount: '', historyId: '', topic: '' })
 const citationSingle = reactive({ documentText: '' })
 type CitationCard = { id: number; marker: string; sentence: string; subSpan: string; previousContext: string; nextContext: string }
 const citationCards = reactive<CitationCard[]>([])
 let citationCardSeq = 0
+// 批量文件：逐文件的引用句卡片（2026-10-18 用户定稿：与单文件同体验——解析完成
+// 自动提取，可核对修改；键=uploadedFiles 的 item.id，提交按文件顺序对位）
+const fileCitationCards = reactive<Record<string, CitationCard[]>>({})
+// 批量文件：逐文件的引用元数据（2026-10-18 用户定稿：每个文件的解析框各带
+// 引用元数据区——粘贴该文件参考文献条目自动解析，可编辑；按文件对位提交）
+type FileMetaEntry = { reference_index: number | null; title: string; year: string; authorsText: string; venue: string; doi: string }
+const fileCitationMeta = reactive<Record<string, { raw: string; entries: FileMetaEntry[]; parsing: boolean; error: string; uploadName?: string; sourceMode: 'paste' | 'upload' }>>({})
+const fileMetaTimers: Record<string, ReturnType<typeof setTimeout>> = {}
+function ensureFileMeta(fileId: string) {
+  if (!fileCitationMeta[fileId]) fileCitationMeta[fileId] = { raw: '', entries: [], parsing: false, error: '', sourceMode: 'paste' }
+  return fileCitationMeta[fileId]
+}
+// 上传参考文献条目文件（2026-10-18 用户定稿：与其他输入模式的"粘贴或上传"一致）
+async function handleFileMetaUpload(fileId: string, event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+  if (!/\.(txt|json|jsonl|csv)$/i.test(file.name)) {
+    showToast('仅支持 TXT、JSON、JSONL、CSV 格式的条目文件')
+    input.value = ''
+    return
+  }
+  const state = ensureFileMeta(fileId)
+  try {
+    state.raw = (await file.text()).trim()
+    state.uploadName = file.name
+    await parseFileMeta(fileId)
+  } catch {
+    showToast('条目文件读取失败，请重试')
+  } finally {
+    input.value = ''
+  }
+}
+function onFileMetaInput(fileId: string) {
+  if (fileMetaTimers[fileId]) clearTimeout(fileMetaTimers[fileId])
+  fileMetaTimers[fileId] = setTimeout(() => { void parseFileMeta(fileId) }, 700)
+}
+async function parseFileMeta(fileId: string) {
+  const state = ensureFileMeta(fileId)
+  const raw = state.raw.trim()
+  if (!raw) {
+    fileCitationMeta[fileId] = { ...state, entries: [], error: '' }
+    return
+  }
+  fileCitationMeta[fileId] = { ...state, parsing: true, error: '' }
+  try {
+    const response = await parseCitationMetadata(raw)
+    const entries = (response.data || []) as Array<Record<string, unknown>>
+    const mapped = entries.map(entry => ({
+      reference_index: (entry.reference_index as number) ?? null,
+      title: String(entry.title || ''),
+      year: entry.year == null ? '' : String(entry.year),
+      authorsText: Array.isArray(entry.authors) ? entry.authors.join('; ') : String(entry.authors || ''),
+      venue: String(entry.venue || ''),
+      doi: String(entry.doi || ''),
+    }))
+    // 整体替换键值触发重渲染（2026-10-18 实测：对返回对象做属性级赋值时，
+    // v-for 源表达式 ensureFileMeta(id).entries 的依赖未被调度——数据在但
+    // DOM 不更新；键级替换稳定触发）
+    fileCitationMeta[fileId] = { ...state, parsing: false, error: mapped.length ? '' : '未能解析出条目，请检查格式（每行一条）', entries: mapped }
+  } catch (error) {
+    fileCitationMeta[fileId] = { ...state, parsing: false, error: error instanceof Error ? error.message : '解析失败' }
+  }
+}
+function removeFileMetaEntry(fileId: string, index: number) {
+  const state = ensureFileMeta(fileId)
+  state.entries.splice(index, 1)
+}
 
-// 句内多引用拆分：单条自然句含多个文献编号（[1][2][3] 或复合 [1,2]/[1-3]）时，
-// 每个文献编号生成一条独立引用句记录（同一意图共用子片段的 [4][5][6] 同样拆分）。
-// 每条携带：marker=绑定的文献编号；subSpan=标记所在子句（按，,；;切分）去掉
-// 引用标记后的局部语义片段。原始完整句子不做截断，保留在 sentence 供上下文核对。
+// 从任意文本提取整句引用卡（单文本/文件共用核心；返回新数组不落全局）
+function extractCitationCardsFrom(rawText: string): CitationCard[] {
+  const text = String(rawText || '').trim()
+  if (!text) return []
+  const sentences = normalizeCitationLinebreaks(filterNonCitationLines(stripReferenceSection(text))).split(/(?<=[。！？!?])\s*|(?<=\.)\s+|\n+/).map(s => s.trim()).filter(Boolean)
+  const cards: CitationCard[] = []
+  const seen = new Set<string>()
+  sentences.forEach((s, i) => {
+    if (looksLikeNonCitationLine(s)) return
+    const key = s.replace(/\s+/g, '')
+    if (seen.has(key)) return
+    const parts = splitSentenceByMarkers(s)
+    if (!parts.length) return
+    seen.add(key)
+    const markers = [...new Set(parts.map(part => part.marker))]
+    cards.push({
+      id: ++citationCardSeq,
+      marker: markers.join(' '),
+      sentence: s,
+      subSpan: s.replace(/[\[［]\d+(?:\s*[,，\-–~]\s*\d+)*[\]］]/g, '').replace(/\s+/g, ' ').trim(),
+      previousContext: i > 0 ? sentences[i - 1] : '（文档开头，无上文）',
+      nextContext: i + 1 < sentences.length ? sentences[i + 1] : '（文档结尾，无下文）',
+    })
+  })
+  return cards
+}
+
+function removeFileCitationCard(fileId: string, cardId: number) {
+  const list = fileCitationCards[fileId]
+  if (!list) return
+  const index = list.findIndex(c => c.id === cardId)
+  if (index >= 0) list.splice(index, 1)
+}
+
+// 句内引用标记探测：返回句中全部文献编号及其所在子句片段。2026-10-18 用户定稿：
+// 引用句以**完整一整句**为一条（与后端同句合并口径一致——此前按编号逐个拆卡，
+// 输入侧解析 20 条 vs 输出侧合并后 7 条对不上）；marker 用于展示与提交，
+// subSpan 为整句去标记后的语义片段。
 function splitSentenceByMarkers(sentence: string): Array<{ marker: string; subSpan: string }> {
-  const markerRe = /\[\d+(?:\s*[,，\-–~]\s*\d+)*\]/g
+  const markerRe = /[\[［]\d+(?:\s*[,，\-–~]\s*\d+)*[\]］]/g
   const matches = Array.from(sentence.matchAll(markerRe))
   if (!matches.length) return []
   // 子句分段（记录起止位置）：引用标记归属其起点所在的子句段；
@@ -238,46 +343,47 @@ function splitSentenceByMarkers(sentence: string): Array<{ marker: string; subSp
 // 各自的引用元数据）；被引文献元数据由用户在下方补充。
 let citationAutoTimer: ReturnType<typeof setTimeout> | null = null
 let citationCardsEdited = false   // 用户增删改过卡片后不再自动覆盖
+let citationCardsAuto = false     // 当前卡片来自自动提取（源文本变更时随之失效清理）
 const citationExtractedCount = ref(0)
 function autoExtractCitation() {
-  const text = citationSingle.documentText.trim()
+  autoExtractCitationFromText(citationSingle.documentText)
+}
+// 引用句卡片提取核心（2026-10-18 抽出）：单文本输入与文件解析文本共用——
+// 文件模式解析完成即调用（自动出卡，不展示全文、无需点按钮）
+function autoExtractCitationFromText(rawText: string) {
+  const text = String(rawText || '').trim()
   // 文本清空 → 已解析的引用句卡片同步清空（2026-09-15 用户定调）
   if (!text) {
     citationExtractedCount.value = 0
     citationCards.splice(0, citationCards.length)
+    citationCardsAuto = false
     return
   }
-  const sentences = text.split(/(?<=[。！？!?])\s*|(?<=\.)\s+|\n+/).map(s => s.trim()).filter(Boolean)
-  const cards: CitationCard[] = []
-  sentences.forEach((s, i) => {
-    for (const { marker, subSpan } of splitSentenceByMarkers(s)) {
-      cards.push({
-        id: ++citationCardSeq,
-        marker,
-        sentence: s,
-        subSpan,
-        previousContext: i > 0 ? sentences[i - 1] : '（文档开头，无上文）',
-        nextContext: i + 1 < sentences.length ? sentences[i + 1] : '（文档结尾，无下文）',
-      })
-    }
-  })
-  citationExtractedCount.value = cards.length
-  if (!cards.length) return
-  citationCards.splice(0, citationCards.length, ...cards)
+  const extracted = extractCitationCardsFrom(text)
+  citationExtractedCount.value = extracted.length
+  if (!extracted.length) return
+  citationCards.splice(0, citationCards.length, ...extracted)
+  citationCardsAuto = true
 }
 watch(() => citationSingle.documentText, () => {
-  // 文本清空 → 无条件同步清空引用句卡片（编辑保护只对"有新文本"生效）
+  // 引用句解析改为纯手动（2026-10-18 用户定稿）：输入文献文本不再自动提取，
+  // 点「从文献文本自动提取」按钮才解析。文本变更时只做失效清理——
+  // 自动提取的卡片随源文本过期一并清掉（防止旧卡配新文的错位提交），
+  // 手动增删改的卡片保留（用户有意构造，不被输入打断）
   if (!citationSingle.documentText.trim()) {
     if (citationAutoTimer) clearTimeout(citationAutoTimer)
     autoExtractCitation()
     return
   }
   if (citationCardsEdited) return
-  if (citationAutoTimer) clearTimeout(citationAutoTimer)
-  citationAutoTimer = setTimeout(autoExtractCitation, 600)
+  if (citationCardsAuto) {
+    citationCards.splice(0, citationCards.length)
+    citationExtractedCount.value = 0
+    citationCardsAuto = false
+  }
 })
 
-function markCitationCardsEdited() { citationCardsEdited = true }
+function markCitationCardsEdited() { citationCardsEdited = true; citationCardsAuto = false }
 function forceAutoExtractCitation() {
   citationCardsEdited = false
   autoExtractCitation()
@@ -288,26 +394,24 @@ function forceAutoExtractCitation() {
 function autoExtractBatchCitation(item: CitationBatchItem) {
   const text = (item.documentText || '').trim()
   if (!text) { showToast('请先填写本条的文献文本，再自动提取引用句。'); return }
-  const sentences = text.split(/(?<=[。！？!?])\s*|(?<=\.)\s+|\n+/).map(s => s.trim()).filter(Boolean)
-  const hits: Array<{ s: string, i: number, marker: string, subSpan: string }> = []
-  sentences.forEach((s, i) => {
-    for (const { marker, subSpan } of splitSentenceByMarkers(s)) hits.push({ s, i, marker, subSpan })
-  })
-  if (!hits.length) { showToast('本条文献文本中未发现引用标记（如 [1]），请手动填写引用句。'); return }
+  // 与单文本/单文件/批量文件同一条提取管线（2026-10-18 用户定稿：四模式一致，
+  // 不再各写一份——此前这里是重复实现，行为会随时间漂移）
+  const cards = extractCitationCardsFrom(text)
+  if (!cards.length) { showToast('本条文献文本中未发现引用标记（如 [1]），请手动填写引用句。'); return }
   requestError.value = ''
-  const fill = (target: CitationBatchItem, hit: { s: string, i: number, marker: string, subSpan: string }) => {
-    target.citationSentence = hit.s
-    target.previousContext = hit.i > 0 ? sentences[hit.i - 1] : '（文档开头，无上文）'
-    target.nextContext = hit.i + 1 < sentences.length ? sentences[hit.i + 1] : '（文档结尾，无下文）'
-    target.citationMarker = hit.marker
-    target.subSpan = hit.subSpan
+  const fill = (target: CitationBatchItem, card: CitationCard) => {
+    target.citationSentence = card.sentence
+    target.previousContext = card.previousContext
+    target.nextContext = card.nextContext
+    target.citationMarker = card.marker
+    target.subSpan = card.subSpan
   }
-  fill(item, hits[0])
+  fill(item, cards[0])
   // 清掉本卡之前展开的旧卡片（重复点击幂等），再按剩余引用句展开
   for (let i = citationBatchItems.length - 1; i >= 0; i -= 1) {
     if (citationBatchItems[i].sourceId === item.id) citationBatchItems.splice(i, 1)
   }
-  for (const hit of hits.slice(1)) {
+  for (const extracted of cards.slice(1)) {
     const card: CitationBatchItem = {
       id: ++batchItemSequence,
       title: item.title,
@@ -323,7 +427,7 @@ function autoExtractBatchCitation(item: CitationBatchItem) {
       refsParsing: false,
       refsError: '',
     }
-    fill(card, hit)
+    fill(card, extracted)
     citationBatchItems.push(card)
   }
 }
@@ -387,6 +491,11 @@ function handleAnchorUpload(event: Event) {
 const supplementalPayload = ref<Record<string, unknown>>({})
 const labelLengthLimit = ref(12)
 const labelLanguageType = ref('auto')
+// 差异度阈值双模式（2026-10-20 定稿）：默认"自动"不传该参数，由后端按语义
+// 可区分度自行优化易混标签；用户切"自定义"才提交 0-1 阈值，后端强制达标
+// 差异度阈值步进档位（2026-10-20 定稿，对齐深度聚类类簇数量交互）：自动在最底，
+// 上一位 0，步进 0.1，顶到 1；自动=不提交阈值参数（后端不优化、模型结果直出）
+const THRESHOLD_LADDER = ['auto', ...Array.from({ length: 11 }, (_, i) => (i / 10).toFixed(1))]
 const customDictionaryName = ref('')
 const customDictionaryTerms = ref('')
 const customDictionaryFile = ref<File | null>(null)
@@ -473,7 +582,9 @@ const onlineRequestValues = computed<Record<string, unknown>>(() => {
     values.cluster_phrase_sets = selectedClusterTask.value?.phraseSets || []
     values.label_length_limit = Number(labelLengthLimit.value)
     values.language_type = labelLanguageType.value
-    values.distinctiveness_threshold = Number(form.threshold)
+    // 自动档不传 distinctiveness_threshold（不传=后端不优化、模型结果直出），
+    // 数值档（0-1，步进 0.1）提交为强制达标阈值
+    if (form.threshold !== 'auto') values.distinctiveness_threshold = Number(form.threshold)
     return values
   }
   if (props.toolId === 'deep-cluster') {
@@ -531,6 +642,11 @@ const onlineRequestValues = computed<Record<string, unknown>>(() => {
     } else if (mode.value === 'batch-text') {
       values.document_title = citationBatchItems.map(item => item.title.trim())
       if (props.toolId === 'citation-sentiment') values.scientific_document_full_text = citationBatchItems.map(item => ({ text: item.documentText }))
+      // 参考文献原始条目逐条对位透传（2026-10-19 对齐：每条引用数据的条目原文
+      // 与解析出的 citation_metadata 一并提供，同单文本口径）
+      if (citationBatchItems.some(item => (item.refsText || '').trim())) {
+        values.reference_entries = citationBatchItems.map(item => (item.refsText || '').trim())
+      }
       values.citation_metadata = citationBatchItems.map(item => item.metaList.map(entry => ({
         citation_marker: entry.reference_index ? `[${entry.reference_index}]` : '',
         reference_index: entry.reference_index,
@@ -552,10 +668,50 @@ const onlineRequestValues = computed<Record<string, unknown>>(() => {
     } else if (mode.value === 'file') {
       // citation-* 的主字段 citation_sentence_and_context 是结构化数据，不能作
       // 文件上传字段名（后端 /file 按 primary 字段名找不到文件会报「缺少上传
-      // 字段」）；文件统一走通用上传字段，PDF 解析与引用句拆分由后端内置链路完成
+      // 字段」）；文件统一走通用上传字段，PDF 解析与引用句拆分由后端内置链路完成。
+      // 2026-10-18：解析完成后前端已自动提取引用句卡片——有卡片时随请求提交
+      // （信任卡片路径，输出引用句数=卡片数）；无卡片走后端自动抽取
       values.file = uploadedFiles[0]?.file || null
+      if (citationCards.length) {
+        values.citation_sentence_and_context = citationCards.map(card => ({
+          citation_sentence: card.sentence,
+          previous_context: card.previousContext,
+          next_context: card.nextContext,
+          citation_marker: card.marker || undefined,
+          citation_sub_span: card.subSpan || undefined,
+        }))
+      }
     } else if (mode.value === 'batch') {
       values.files = uploadedFiles.map(item => item.file)
+      // 批量文件（2026-10-18 用户定稿：与单文件同体验）：逐文件提取的引用句卡片
+      // 按文件顺序对位提交（数组的数组，外层下标=文件序）；无卡片的文件给空数组
+      // （后端对该文件走自动抽取兜底）
+      const cardToFile = (card: CitationCard) => ({
+        citation_sentence: card.sentence,
+        previous_context: card.previousContext,
+        next_context: card.nextContext,
+        citation_marker: card.marker || undefined,
+        citation_sub_span: card.subSpan || undefined,
+      })
+      values.citation_contexts_by_file = uploadedFiles.map(item => (fileCitationCards[item.id] || []).map(cardToFile))
+      // 逐文件引用元数据（与文本模式字段同构，按文件顺序对位）
+      const metaEntryToPayload = (entry: FileMetaEntry) => ({
+        citation_marker: entry.reference_index ? `[${entry.reference_index}]` : '',
+        reference_index: entry.reference_index,
+        authors: entry.authorsText.split(/[;；,，]/).map(s => s.trim()).filter(Boolean),
+        title: entry.title,
+        work_name: entry.title,
+        publication_year: entry.year,
+        year: entry.year,
+        venue: entry.venue,
+        doi: entry.doi,
+      })
+      values.citation_metadata_by_file = uploadedFiles.map(item => (fileCitationMeta[item.id]?.entries || []).map(metaEntryToPayload))
+      // 逐文件参考文献原始条目（2026-10-19 对齐：各文件解析框粘贴/上传的条目
+      // 原文按文件顺序对位，与 citation_metadata_by_file 同口径）
+      if (uploadedFiles.some(item => (fileCitationMeta[item.id]?.raw || '').trim())) {
+        values.reference_entries_by_file = uploadedFiles.map(item => (fileCitationMeta[item.id]?.raw || '').trim())
+      }
     }
     return values
   }
@@ -711,9 +867,10 @@ function clearDictionaryFile() {
 
 
 function adjustThreshold(direction: 1 | -1) {
-  const current = Number(form.threshold)
-  const next = Math.min(1, Math.max(0, Math.round((current + direction * 0.05) * 100) / 100))
-  form.threshold = next.toFixed(2)
+  const idx = THRESHOLD_LADDER.indexOf(form.threshold)
+  const cur = idx >= 0 ? idx : 0
+  const next = Math.min(THRESHOLD_LADDER.length - 1, Math.max(0, cur + direction))
+  form.threshold = THRESHOLD_LADDER[next]
 }
 
 function adjustWeightBoost(direction: 1 | -1) {
@@ -864,6 +1021,33 @@ watch(() => props.toolId, () => {
 
 watch(mode, (next, previous) => {
   if (next !== previous && (next === 'file' || next === 'batch')) uploadedFiles.splice(0)
+  // 切走即清空原输入方式的输入（2026-10-18 用户定稿，适用于全部功能点）：
+  // 输入方式互切后旧输入残留，切回时内容还在，容易误以为已带入或误提交。
+  // 文本类清正文/题目；文件类清已传文件（含预解析结果）；数据库选择类清选中项
+  if (previous === 'text') {
+    form.text = ''
+    form.documentTitle = ''
+    form.projectName = ''
+    citationSingle.documentText = ''
+  } else if (previous === 'batch-text') {
+    batchTexts.splice(0)
+    citationBatchItems.splice(0)
+    docs.splice(0)
+  } else if (previous === 'file' || previous === 'batch') {
+    uploadedFiles.splice(0)
+    // 文件模式自动提取的引用句卡片随文件一并失效（2026-10-18）
+    if (citationCardsAuto) {
+      citationCards.splice(0, citationCards.length)
+      citationExtractedCount.value = 0
+      citationCardsAuto = false
+    }
+    Object.keys(fileCitationCards).forEach(key => delete fileCitationCards[key])
+  } else if (previous === 'collection') {
+    selectedCollectionId.value = ''
+    selectedClusterTaskId.value = ''
+  } else if (previous === 'existing-result') {
+    selectedNerRecordId.value = ''
+  }
   if (next === 'batch-text' && batchTexts.length === 0) {
     addBatchText()
     addBatchText()
@@ -1048,8 +1232,13 @@ async function processSelectedFiles(files: File[], multiple: boolean, reset?: ()
   files.forEach(file => {
     const duplicate = uploadedFiles.some(item => item.name === file.name && item.size === file.size && item.file.lastModified === file.lastModified)
     if (duplicate) return
+    // 引用工具：重传同文件（id 相同）先清旧解析状态（2026-10-19 修复：
+    // 移除未走 removeUploadedFile 的路径——如单文件整体替换——旧元数据残留）
+    const _fileId = `${file.name}-${file.size}-${file.lastModified}`
+    delete fileCitationCards[_fileId]
+    delete fileCitationMeta[_fileId]
     const entry: UploadedFileItem = {
-      id: `${file.name}-${file.size}-${file.lastModified}`,
+      id: _fileId,
       file,
       name: file.name,
       size: file.size,
@@ -1244,11 +1433,30 @@ function uploadAndParse(item: UploadedFileItem, onDone: () => void) {
           item.parseId = row.parse_id
           item.parsedChars = row.char_count
           item.parsedTitle = row.parsed_title || ''
+          item.parsedText = typeof row.text === 'string' ? row.text : ''
+          item.parsedYear = typeof row.parsed_year === 'string' ? row.parsed_year : ''
           // 自动题名：解析出的论文题名覆盖文件名兜底值（用户可再改）
           if (item.parsedTitle && (!item.title || item.title === item.name)) {
             item.title = item.parsedTitle
           }
           item.parseState = 'done'
+          // 深度聚类（2026-10-19 用户定稿）：文献元数据自动解析——编号按序自动
+          // 生成、发表年份从解析文本头部正则抽取（题名此前已自动覆盖），用户
+          // 无需手填；字段保留可编辑用于纠偏
+          if (props.toolId === 'deep-cluster') {
+            if (!item.documentId) item.documentId = `DOC${String(uploadedFiles.indexOf(item) + 1).padStart(3, '0')}`
+            if (!item.publicationDate && item.parsedYear) item.publicationDate = item.parsedYear
+          }
+          // 引用工具单文件（2026-10-18 用户定稿）：解析完成即自动提取引用句
+          // 卡片（无需用户点按钮、不展示文献全文），卡片可核对修改后提交
+          if (props.toolId.startsWith('citation-') && mode.value === 'file' && item.parsedText) {
+            autoExtractCitationFromText(item.parsedText)
+          }
+          // 引用工具批量文件（2026-10-18）：每篇解析完成即提取该篇卡片（对位存储）
+          if (props.toolId.startsWith('citation-') && mode.value === 'batch' && item.parsedText) {
+            fileCitationCards[item.id] = extractCitationCardsFrom(item.parsedText)
+            ensureFileMeta(item.id)   // 该文件的引用元数据编辑区状态就位
+          }
         } else {
           item.parseState = 'error'
           item.parseError = body?.message || '解析失败'
@@ -1275,7 +1483,9 @@ function retryParse(item: UploadedFileItem) {
 function removeUploadedFile(id: string) {
   const index = uploadedFiles.findIndex(item => item.id === id)
   if (index >= 0) uploadedFiles.splice(index, 1)
-}
+  delete fileCitationCards[id]   // 引用工具批量文件：卡片随文件移除
+  delete fileCitationMeta[id]    // 元数据随文件移除（2026-10-19 修复：此前残留，
+}                                // 同文件重传（同名同大小同修改时间→同 id）旧数据复活
 
 function formatFileSize(size: number) {
   if (size < 1024 * 1024) return `${Math.max(1, Math.round(size / 1024))} KB`
@@ -1748,7 +1958,6 @@ function rqResultAsText(data: Record<string, unknown> | undefined, bySection: bo
       lines.push(`  类型：${st.question_type || '—'} | 研究对象：${st.research_object || '—'} | 置信度：${s.confidence ?? '—'}`)
       const cons = (st.constraints as string[]) || []
       if (cons.length) lines.push(`  约束条件：${cons.join('、')}`)
-      lines.push(`  来源：${((s.source_sections as string[]) || ['—']).join(' / ')}`)
       lines.push('')
     })
     return lines.join('\n')
@@ -1778,6 +1987,11 @@ function toggleDownloadMenu() {
     if (form.outputFormat === '数据库写入结构') { downloadDefinitionSql(); return }
     downloadResult(); return
   }
+  if (props.toolId === 'relation-extract') {
+    // 实体关系识别（2026-10-19 需求）：JSON / RDF 两种格式
+    downloadMenuOpen.value = !downloadMenuOpen.value
+    return
+  }
   if (!['zh-abstract-move', 'en-abstract-move', 'zh-classify', 'en-classify', 'zh-keyword', 'en-keyword', 'citation-sentiment', 'general-ner'].includes(props.toolId)) { downloadResult(); return }   // 其他工具行为不变
   downloadMenuOpen.value = !downloadMenuOpen.value
 }
@@ -1785,13 +1999,41 @@ function csvCell(value: unknown) {
   const s = String(value ?? '')
   return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s
 }
-function downloadAbstractMoveCsv() {
+// 下载取数：批量（批量文本/批量文件）响应是 batch_id 信封（results[] 包每篇
+// result），专用 CSV/SQL 此前只读 data.moves 等顶层键 → 批量下载只剩表头
+// （2026-10-18 用户反馈"CSV 没有内容"根因）。统一解包成逐篇记录，单篇即 [data]
+function downloadResultRecords(): Array<Record<string, unknown>> {
   const data = (result.value as Record<string, unknown>)?.data as Record<string, unknown> | undefined
-  const title = ((data?.document as Record<string, unknown>)?.title as string) || ''
-  const moves = ((data?.moves as Array<Record<string, unknown>>) || []).filter(m => m && m.text)
+  if (!data) return []
+  if (Array.isArray(data.results)) {
+    return (data.results as Array<Record<string, unknown>>)
+      .map(item => {
+        const rec = (item?.result && typeof item.result === 'object' ? item.result : item) as Record<string, unknown>
+        // 信封条目带 source.title（在线测试每篇题目），结果缺 document_title 时补上
+        if (rec && rec.document_title == null) {
+          const t = (item?.source as Record<string, unknown> | undefined)?.title
+          if (typeof t === 'string' && t.trim()) rec.document_title = t
+        }
+        return rec
+      })
+      .filter(rec => rec && typeof rec === 'object')
+  }
+  return [data]
+}
+function recordTitle(rec: Record<string, unknown>): string {
+  return String(rec.document_title
+    ?? (rec.document as Record<string, unknown> | undefined)?.title
+    ?? form.documentTitle
+    ?? '')
+}
+function downloadAbstractMoveCsv() {
+  const moves = downloadResultRecords().flatMap(rec =>
+    ((rec.moves as Array<Record<string, unknown>>) || [])
+      .filter(m => m && m.text)
+      .map(m => [recordTitle(rec), m.label, `${m.start ?? ''}-${m.end ?? ''}`, m.text, m.confidence ?? '']))
   const lines = [
     ['文献题名', '语步类别', '句子位置', '原文片段', '置信度评分'].map(csvCell).join(','),
-    ...moves.map(m => [title, m.label, `${m.start ?? ''}-${m.end ?? ''}`, m.text, m.confidence ?? ''].map(csvCell).join(',')),
+    ...moves.map(row => row.map(csvCell).join(',')),
   ]
   const blob = new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' })
   const url = URL.createObjectURL(blob); const a = document.createElement('a')
@@ -1799,37 +2041,37 @@ function downloadAbstractMoveCsv() {
   downloadMenuOpen.value = false
 }
 function downloadClassificationCsv() {
-  const data = (result.value as Record<string, unknown>)?.data as Record<string, unknown> | undefined
-  const title = ((data?.document as Record<string, unknown>)?.title as string)
-    || String(data?.document_title || '')
   // 分类结果：classifications 数组（每条含 clc_code/category_name/label/confidence/role；
   // zh 用 category_name，en 用 label，两者兼容）。列与可视化弹窗对齐（2026-10-15
-  // 用户定稿：下载要完整记录弹窗输出字段）——补分类路径、领域标签，en 补跨语言映射对
-  const cls = ((data?.classifications as Array<Record<string, unknown>>) || []).filter(c => c && c.clc_code)
+  // 用户定稿：下载要完整记录弹窗输出字段）——补分类路径、领域标签，en 补跨语言映射对。
+  // 2026-10-18：改走 downloadResultRecords，批量信封逐篇解包（此前批量只剩表头）
   const isEn = props.toolId === 'en-classify'
-  const domainLabels = (data?.domain_labels as Array<Record<string, unknown>>) || []
-  const clm = (data?.cross_language_mapping || {}) as Record<string, unknown>
   const pathOf = (c: Record<string, unknown>) => Array.isArray(c.classification_path)
     ? (c.classification_path as unknown[]).join(' > ') : String(c.classification_path || '')
-  const pairOf = (rowIndex: number) => {
-    const pair = ((rowIndex > 0 ? clm.secondary : clm) || {}) as Record<string, unknown>
-    const s = String(pair.source_term || '').trim(); const z = String(pair.zh_term || '').trim()
-    return s && z ? `${s}—${z}` : ''
-  }
   const header = ['文献题名', '角色', '中图分类号', '分类名称', '分类路径', '置信度',
     ...(isEn ? ['跨语言类目映射'] : []), '领域标签']
   const lines = [
     header.map(csvCell).join(','),
-    ...cls.map((c, rowIndex) => [
-      title,
-      String(c.role || 'main') === 'secondary' || rowIndex > 0 ? '次分类' : '主分类',
-      String(c.clc_code || ''),
-      String(c.category_name || c.label || ''),
-      pathOf(c),
-      String(c.confidence ?? ''),
-      ...(isEn ? [pairOf(rowIndex)] : []),
-      (() => { const l = domainLabels[rowIndex] as unknown; return l == null ? '' : String((l as Record<string, unknown>).label || (l as Record<string, unknown>).name || l) })(),
-    ].map(csvCell).join(',')),
+    ...downloadResultRecords().flatMap(rec => {
+      const cls = ((rec.classifications as Array<Record<string, unknown>>) || []).filter(c => c && c.clc_code)
+      const domainLabels = (rec.domain_labels as Array<Record<string, unknown>>) || []
+      const clm = (rec.cross_language_mapping || {}) as Record<string, unknown>
+      const pairOf = (rowIndex: number) => {
+        const pair = ((rowIndex > 0 ? clm.secondary : clm) || {}) as Record<string, unknown>
+        const s = String(pair.source_term || '').trim(); const z = String(pair.zh_term || '').trim()
+        return s && z ? `${s}—${z}` : ''
+      }
+      return cls.map((c, rowIndex) => [
+        recordTitle(rec),
+        String(c.role || 'main') === 'secondary' || rowIndex > 0 ? '次分类' : '主分类',
+        String(c.clc_code || ''),
+        String(c.category_name || c.label || ''),
+        pathOf(c),
+        String(c.confidence ?? ''),
+        ...(isEn ? [pairOf(rowIndex)] : []),
+        (() => { const l = domainLabels[rowIndex] as unknown; return l == null ? '' : String((l as Record<string, unknown>).label || (l as Record<string, unknown>).name || l) })(),
+      ].map(csvCell).join(','))
+    }),
   ]
   const blob = new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' })
   const url = URL.createObjectURL(blob); const a = document.createElement('a')
@@ -1838,37 +2080,38 @@ function downloadClassificationCsv() {
 }
 
 // 英文科技文献分类：XML（结构化分类结果）——文档信息 + 主/次分类（含路径）+ 领域标签
+// 2026-10-18：批量信封逐篇解包（每篇一个 document 节点）
 function downloadClassificationXml() {
-  const data = (result.value as Record<string, unknown>)?.data as Record<string, unknown> | undefined
-  const title = ((data?.document as Record<string, unknown>)?.title as string)
-    || String(data?.document_title || '')
   const escXml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
-  const cls = ((data?.classifications as Array<Record<string, unknown>>) || []).filter(c => c && c.clc_code)
   const pathOf = (c: Record<string, unknown>) => {
     const p = c.classification_path
     return Array.isArray(p) ? p.join(' > ') : String(p || '')
   }
-  const items = cls.map((c, i) => `    <classification id="${i + 1}" role="${c.role === 'secondary' ? 'secondary' : 'primary'}">
+  const docs = downloadResultRecords().map(rec => {
+    const cls = ((rec.classifications as Array<Record<string, unknown>>) || []).filter(c => c && c.clc_code)
+    const domainList = (rec.domain_labels as Array<Record<string, unknown>>) || []
+    const items = cls.map((c, i) => `    <classification id="${i + 1}" role="${c.role === 'secondary' ? 'secondary' : 'primary'}">
       <clc_code>${escXml(String(c.clc_code || ''))}</clc_code>
       <name>${escXml(String(c.category_name || c.label || ''))}</name>
       <confidence>${c.confidence ?? ''}</confidence>
       <path>${escXml(pathOf(c))}</path>
     </classification>`).join('\n')
-  const domainList = (data?.domain_labels as Array<Record<string, unknown>>) || []
-  const domains = domainList
-    .map(d => `    <domain confidence="${d.confidence ?? ''}">${escXml(String(d.label || d.name || ''))}</domain>`).join('\n')
+    const domains = domainList
+      .map(d => `    <domain confidence="${d.confidence ?? ''}">${escXml(String(d.label || d.name || ''))}</domain>`).join('\n')
+    return `  <document>
+    <title>${escXml(recordTitle(rec))}</title>
+    <is_interdisciplinary>${rec.is_interdisciplinary === true ? 'true' : 'false'}</is_interdisciplinary>
+    <classifications count="${cls.length}">
+${items}
+    </classifications>
+    <domain_labels count="${domainList.length}">
+${domains}
+    </domain_labels>
+  </document>`
+  })
   const xml = `<?xml version="1.0" encoding="UTF-8"?>
 <classificationResult>
-  <document>
-    <title>${escXml(title)}</title>
-    <is_interdisciplinary>${data?.is_interdisciplinary === true ? 'true' : 'false'}</is_interdisciplinary>
-  </document>
-  <classifications count="${cls.length}">
-${items}
-  </classifications>
-  <domain_labels count="${domainList.length}">
-${domains}
-  </domain_labels>
+${docs.join('\n')}
 </classificationResult>`
   const blob = new Blob(['﻿' + xml], { type: 'application/xml;charset=utf-8' })
   const url = URL.createObjectURL(blob); const a = document.createElement('a')
@@ -1877,34 +2120,34 @@ ${domains}
 }
 
 function downloadKeywordCsv() {
-  const data = (result.value as Record<string, unknown>)?.data as Record<string, unknown> | undefined
-  const title = form.documentTitle || ((data?.document as Record<string, unknown>)?.title as string) || ''
-  const kws = ((data?.keywords as Array<Record<string, unknown>>) || []).filter(k => k && (k.keyword || k.term))
   // 列与可视化弹窗对齐（2026-10-15）：中文=排序/关键词/置信度/词典命中/权重变化；
-  // 英文=排序/关键词/规范化形式/置信度/科研分类标签
+  // 英文=排序/关键词/规范化形式/置信度/科研分类标签。2026-10-18：批量信封逐篇解包
   const isEn = props.toolId === 'en-keyword'
   const header = isEn
     ? ['文献题名', '排序', '关键词/主题短语', '规范化形式', '置信度', '科研分类标签']
     : ['文献题名', '排序', '关键词/短语', '置信度', '词典命中', '权重变化']
   const lines = [
     header.map(csvCell).join(','),
-    ...kws.map((k, index) => {
-      if (isEn) {
-        const mapping = (k.classification_mapping || {}) as Record<string, unknown>
-        return [title,
-          String(k.rank ?? index + 1),
-          String(k.term || k.keyword || ''),
-          String(k.normalized_term || ''),
-          String(k.prob ?? k.confidence ?? ''),
-          Object.keys(mapping).length ? `${mapping.code || ''} ${mapping.label || ''}`.trim() : '未映射'].map(csvCell).join(',')
-      }
-      return [title,
-        String(k.rank ?? index + 1),
-        String(k.keyword || k.term || ''),
-        String(k.prob ?? k.confidence ?? ''),
-        k.custom_dictionary_hit || k.adaptive_resource_match ? '用户词典命中' : '未命中',
-        Number(k.weight_change) > 0 ? `+${Number(k.weight_change).toFixed(2)}` : '0.00'].map(csvCell).join(',')
-    }),
+    ...downloadResultRecords().flatMap(rec =>
+      ((rec.keywords as Array<Record<string, unknown>>) || [])
+        .filter(k => k && (k.keyword || k.term))
+        .map((k, index) => {
+          if (isEn) {
+            const mapping = (k.classification_mapping || {}) as Record<string, unknown>
+            return [recordTitle(rec),
+              String(k.rank ?? index + 1),
+              String(k.term || k.keyword || ''),
+              String(k.normalized_term || ''),
+              String(k.prob ?? k.confidence ?? ''),
+              Object.keys(mapping).length ? `${mapping.code || ''} ${mapping.label || ''}`.trim() : '未映射'].map(csvCell).join(',')
+          }
+          return [recordTitle(rec),
+            String(k.rank ?? index + 1),
+            String(k.keyword || k.term || ''),
+            String(k.prob ?? k.confidence ?? ''),
+            k.custom_dictionary_hit || k.adaptive_resource_match ? '用户词典命中' : '未命中',
+            Number(k.weight_change) > 0 ? `+${Number(k.weight_change).toFixed(2)}` : '0.00'].map(csvCell).join(',')
+        })),
   ]
   const blob = new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' })
   const url = URL.createObjectURL(blob); const a = document.createElement('a')
@@ -1913,28 +2156,30 @@ function downloadKeywordCsv() {
 }
 
 function downloadKeywordXml() {
-  const data = (result.value as Record<string, unknown>)?.data as Record<string, unknown> | undefined
-  const title = form.documentTitle || ((data?.document as Record<string, unknown>)?.title as string) || ''
-  const kws = ((data?.keywords as Array<Record<string, unknown>>) || []).filter(k => k && (k.keyword || k.term))
-  // 字段与可视化弹窗对齐（2026-10-15）：规范化形式 + 科研分类标签
+  // 字段与可视化弹窗对齐（2026-10-15）：规范化形式 + 科研分类标签。
+  // 2026-10-18：批量信封逐篇解包（每篇一个 document 节点）
   const escXml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
-  const items = kws.map((k, i) => {
-    const mapping = (k.classification_mapping || {}) as Record<string, unknown>
-    return `    <keyword id="${i + 1}">
+  const docs = downloadResultRecords().map(rec => {
+    const kws = ((rec.keywords as Array<Record<string, unknown>>) || []).filter(k => k && (k.keyword || k.term))
+    const items = kws.map((k, i) => {
+      const mapping = (k.classification_mapping || {}) as Record<string, unknown>
+      return `    <keyword id="${i + 1}">
       <term>${escXml(String(k.keyword || k.term || ''))}</term>
       <normalized_term>${escXml(String(k.normalized_term || ''))}</normalized_term>
       <confidence>${k.prob ?? k.confidence ?? ''}</confidence>
       <classification_mapping>${Object.keys(mapping).length ? `${escXml(String(mapping.code || ''))} ${escXml(String(mapping.label || ''))}`.trim() : '未映射'}</classification_mapping>
     </keyword>`
-  }).join('\n')
+    }).join('\n')
+    return `  <document>
+    <title>${escXml(recordTitle(rec))}</title>
+    <keywords count="${kws.length}">
+${items}
+    </keywords>
+  </document>`
+  })
   const xml = `<?xml version="1.0" encoding="UTF-8"?>
 <keywordRecognitionResult>
-  <document>
-    <title>${escXml(title)}</title>
-  </document>
-  <keywords count="${kws.length}">
-${items}
-  </keywords>
+${docs.join('\n')}
 </keywordRecognitionResult>`
   const blob = new Blob(['\ufeff' + xml], { type: 'application/xml;charset=utf-8' })
   const url = URL.createObjectURL(blob); const a = document.createElement('a')
@@ -1943,25 +2188,25 @@ ${items}
 }
 
 function downloadCitationCsv() {
-  const data = (result.value as Record<string, unknown>)?.data as Record<string, unknown> | undefined
-  const title = form.documentTitle || ((data?.document as Record<string, unknown>)?.title as string) || ''
-  // 引用结果：citation_sentiment_results 或 results 数组。列与可视化弹窗对齐
-  // （2026-10-15）：主表四要素 + 上下文页签的前文/后文
-  const items = ((data?.citation_sentiment_results || data?.results) as Array<Record<string, unknown>>) || []
+  // 引用结果：citation_sentiment_results 数组。列与可视化弹窗对齐（2026-10-15）：
+  // 主表四要素 + 上下文页签的前文/后文。2026-10-18：批量信封逐篇解包
   const lines = [
     ['文献题名', '引用句', '情感标签', '置信度', '前文', '后文', '被引文献'].map(csvCell).join(','),
-    ...items.filter(r => r && (r.citation_sentence || r.sentence)).map(r => {
-      const ctx = (r.context || {}) as Record<string, unknown>
-      return [
-        title,
-        String(r.citation_sentence || r.sentence || ''),
-        String(r.sentiment || r.sentiment_label || r.label || ''),
-        String(r.confidence ?? ''),
-        String(ctx.before || ctx.previous_sentence || ''),
-        String(ctx.after || ctx.next_sentence || ''),
-        String(r.cited_title || r.work_name || ''),
-      ].map(csvCell).join(',')
-    }),
+    ...downloadResultRecords().flatMap(rec =>
+      ((rec.citation_sentiment_results as Array<Record<string, unknown>>) || [])
+        .filter(r => r && (r.citation_sentence || r.sentence))
+        .map(r => {
+          const ctx = (r.context || {}) as Record<string, unknown>
+          return [
+            recordTitle(rec),
+            String(r.citation_sentence || r.sentence || ''),
+            String(r.sentiment || r.sentiment_label || r.label || ''),
+            String(r.confidence ?? ''),
+            String(ctx.before || ctx.previous_sentence || ''),
+            String(ctx.after || ctx.next_sentence || ''),
+            String(r.cited_title || r.work_name || ''),
+          ].map(csvCell).join(',')
+        })),
   ]
   const blob = new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' })
   const url = URL.createObjectURL(blob); const a = document.createElement('a')
@@ -1970,21 +2215,22 @@ function downloadCitationCsv() {
 }
 
 function downloadNerCsv() {
-  const data = (result.value as Record<string, unknown>)?.data as Record<string, unknown> | undefined
-  const title = form.documentTitle || ((data?.document as Record<string, unknown>)?.title as string) || ''
-  const ents = ((data?.entities || data?.entity_results) as Array<Record<string, unknown>>) || []
-  // 列与可视化弹窗对齐（2026-10-15）：补编号（实体编号）与语境片段
+  // 列与可视化弹窗对齐（2026-10-15）：补编号（实体编号）与语境片段。
+  // 2026-10-18：批量信封逐篇解包（此前批量只剩表头）
   const lines = [
     ['文献题名', '编号', '实体名称', '实体类别', '实体位置', '语境片段', '置信度'].map(csvCell).join(','),
-    ...ents.filter(e => e && (e.text || e.entity || e.name)).map((e, index) => [
-      title,
-      String(e.entity_id || e.id || `E${index + 1}`),
-      String(e.text || e.entity || e.name || ''),
-      String(e.entity_type || e.type || ''),
-      e.start != null ? `字符 ${e.start}-${e.end}` : String(e.position || ''),
-      String(e.context || ''),
-      String(e.confidence ?? ''),
-    ].map(csvCell).join(',')),
+    ...downloadResultRecords().flatMap(rec =>
+      ((rec.entities || rec.entity_results) as Array<Record<string, unknown>> || [])
+        .filter(e => e && (e.text || e.entity || e.name))
+        .map((e, index) => [
+          recordTitle(rec),
+          String(e.entity_id || e.id || `E${index + 1}`),
+          String(e.text || e.entity || e.name || ''),
+          String(e.entity_type || e.type || ''),
+          e.start != null ? `字符 ${e.start}-${e.end}` : String(e.position || ''),
+          String(e.context || ''),
+          String(e.confidence ?? ''),
+        ].map(csvCell).join(','))),
   ]
   const blob = new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' })
   const url = URL.createObjectURL(blob); const a = document.createElement('a')
@@ -2006,24 +2252,25 @@ function definitionSourceLabel(sub: Record<string, unknown>): string {
   return ''
 }
 function downloadDefinitionCsv() {
-  const data = (result.value as Record<string, unknown>)?.data as Record<string, unknown> | undefined
-  const title = form.documentTitle || String(data?.document_title || ((data?.document as Record<string, unknown>)?.title as string) || '')
-  const defs = ((data?.definitions || data?.definition_results) as Array<Record<string, unknown>>) || []
+  // 2026-10-18：批量信封逐篇解包（此前批量只剩表头）
   const rows = [['编号', '文献题名', '概念词', '概念定义句', '来源', '句式', '置信度'].map(csvCell).join(',')]
   let seq = 0
-  for (const item of defs) {
-    const subs = Array.isArray(item?.definitions) && item.definitions.length ? item.definitions : [item]
-    for (const sub of subs as Array<Record<string, unknown>>) {
-      seq += 1
-      rows.push([
-        String(sub.definition_id || item.definition_id || `D${seq}`),
-        title,
-        String(item.concept || sub.concept || ''),
-        String(sub.sentence || sub.definition || ''),
-        definitionSourceLabel(sub),
-        String(sub.pattern || ''),
-        String(sub.confidence ?? ''),
-      ].map(csvCell).join(','))
+  for (const rec of downloadResultRecords()) {
+    const defs = ((rec.definitions || rec.definition_results) as Array<Record<string, unknown>>) || []
+    for (const item of defs) {
+      const subs = Array.isArray(item?.definitions) && item.definitions.length ? item.definitions : [item]
+      for (const sub of subs as Array<Record<string, unknown>>) {
+        seq += 1
+        rows.push([
+          String(sub.definition_id || item.definition_id || `D${seq}`),
+          recordTitle(rec),
+          String(item.concept || sub.concept || ''),
+          String(sub.sentence || sub.definition || ''),
+          definitionSourceLabel(sub),
+          String(sub.pattern || ''),
+          String(sub.confidence ?? ''),
+        ].map(csvCell).join(','))
+      }
     }
   }
   const content = rows.join('\r\n')
@@ -2038,42 +2285,47 @@ function downloadDefinitionCsv() {
 // definitions 展平兜底生成（此前 recs 为空 → 下载的 SQL 只有建表语句没有数据），
 // 并补齐弹窗字段（编号/来源字符位置）
 function downloadDefinitionSql() {
-  const data = (result.value as Record<string, unknown>)?.data as Record<string, unknown> | undefined
-  const title = form.documentTitle || String(data?.document_title || '')
   const esc = (v: unknown) => v === null || v === undefined ? 'NULL' : `'${String(v).replace(/'/g, "''")}'`
   // definitions 聚合平铺（含来源字符位置，与弹窗"来源"列同源）；后端 database_records
-  // 与之同序生成（semantic_service 同一循环），按下标配对补齐位置/编号
-  const defs = ((data?.definitions || data?.definition_results) as Array<Record<string, unknown>>) || []
+  // 与之同序生成（semantic_service 同一循环），按下标配对补齐位置/编号。
+  // 2026-10-18：批量信封逐篇解包（此前批量只剩建表语句）
   const flat: Array<Record<string, unknown>> = []
-  for (const item of defs) {
-    const subs = Array.isArray(item?.definitions) && item.definitions.length ? item.definitions : [item]
-    for (const sub of subs as Array<Record<string, unknown>>) {
-      const pos = (sub.position || sub.source_position) as Record<string, unknown> | undefined
-      flat.push({
-        concept: item.concept || sub.concept,
-        definition_sentence: sub.sentence || sub.definition,
-        definition_pattern: sub.pattern,
-        confidence: sub.confidence,
-        source_start: pos?.start ?? sub.start ?? null,
-        source_end: pos?.end ?? sub.end ?? null,
-      })
+  for (const rec of downloadResultRecords()) {
+    const defs = ((rec.definitions || rec.definition_results) as Array<Record<string, unknown>>) || []
+    const dbRecs = ((rec.database_records) as Array<Record<string, unknown>>) || []
+    const recFlat: Array<Record<string, unknown>> = []
+    for (const item of defs) {
+      const subs = Array.isArray(item?.definitions) && item.definitions.length ? item.definitions : [item]
+      for (const sub of subs as Array<Record<string, unknown>>) {
+        const pos = (sub.position || sub.source_position) as Record<string, unknown> | undefined
+        recFlat.push({
+          concept: item.concept || sub.concept,
+          definition_sentence: sub.sentence || sub.definition,
+          definition_pattern: sub.pattern,
+          confidence: sub.confidence,
+          source_start: pos?.start ?? sub.start ?? null,
+          source_end: pos?.end ?? sub.end ?? null,
+        })
+      }
     }
+    const merged = recFlat.length
+      ? recFlat.map((f, i) => {
+          const rec2 = dbRecs[i] || {}
+          return {
+            concept_id: rec2.concept_id || `cdef_${String(flat.length + i + 1).padStart(4, '0')}`,
+            ...f,
+            ...(rec2.concept ? { concept: rec2.concept, definition_sentence: rec2.definition_sentence,
+                                  definition_pattern: rec2.definition_pattern, confidence: rec2.confidence } : {}),
+            domain_label: rec2.domain_label ?? rec.domain_label ?? null,
+            title: recordTitle(rec),
+          }
+        })
+      : dbRecs.map((r, i) => ({ source_start: null, source_end: null, ...r, title: recordTitle(rec),
+          concept_id: r.concept_id || `cdef_${String(flat.length + i + 1).padStart(4, '0')}` }))
+    flat.push(...merged)
   }
-  const dbRecs = ((data?.database_records) as Array<Record<string, unknown>>) || []
-  const recs = flat.length
-    ? flat.map((f, i) => {
-        const rec = dbRecs[i] || {}
-        return {
-          concept_id: rec.concept_id || `cdef_${String(i + 1).padStart(4, '0')}`,
-          ...f,
-          ...(rec.concept ? { concept: rec.concept, definition_sentence: rec.definition_sentence,
-                              definition_pattern: rec.definition_pattern, confidence: rec.confidence } : {}),
-          domain_label: rec.domain_label ?? data?.domain_label ?? null,
-        }
-      })
-    : dbRecs.map((r, i) => ({ source_start: null, source_end: null, ...r, concept_id: r.concept_id || `cdef_${String(i + 1).padStart(4, '0')}` }))
-  const values = recs.filter(r => r && (r.concept || r.definition_sentence)).map(r =>
-    `(${esc(title)}, ${esc(r.concept_id || '')}, ${esc(r.concept)}, ${esc(r.definition_sentence)}, ${esc(r.definition_pattern)}, ${r.source_start ?? 'NULL'}, ${r.source_end ?? 'NULL'}, ${r.confidence ?? 'NULL'}, ${esc(r.domain_label || null)})`)
+  const values = flat.filter(r => r && (r.concept || r.definition_sentence)).map(r =>
+    `(${esc(r.title ?? '')}, ${esc(r.concept_id || '')}, ${esc(r.concept)}, ${esc(r.definition_sentence)}, ${esc(r.definition_pattern)}, ${r.source_start ?? 'NULL'}, ${r.source_end ?? 'NULL'}, ${r.confidence ?? 'NULL'}, ${esc(r.domain_label || null)})`)
   const sql = [
     '-- 概念定义句识别结果（definition-detect）',
     'CREATE TABLE IF NOT EXISTS definition_detect_result (',
@@ -2098,13 +2350,14 @@ function downloadDefinitionSql() {
 }
 
 function downloadNerSql() {
-  const data = (result.value as Record<string, unknown>)?.data as Record<string, unknown> | undefined
-  const title = form.documentTitle || ((data?.document as Record<string, unknown>)?.title as string) || ''
-  const ents = ((data?.entities || data?.entity_results) as Array<Record<string, unknown>>) || []
   const esc = (v: unknown) => v === null || v === undefined ? 'NULL' : `'${String(v).replace(/'/g, "''")}'`
-  // 字段与可视化弹窗对齐（2026-10-15）：补实体编号 + 语境片段
-  const rows = ents.filter(e => e && (e.text || e.entity || e.name)).map((e, index) =>
-    `(${esc(title)}, ${esc(e.entity_id || e.id || `E${index + 1}`)}, ${esc(e.text || e.entity || e.name)}, ${esc(e.entity_type || e.type || '')}, ${e.start ?? 'NULL'}, ${e.end ?? 'NULL'}, ${esc(e.context || null)}, ${e.confidence ?? 'NULL'})`)
+  // 字段与可视化弹窗对齐（2026-10-15）：补实体编号 + 语境片段。
+  // 2026-10-18：批量信封逐篇解包（此前批量只剩建表语句）
+  const rows = downloadResultRecords().flatMap(rec =>
+    ((rec.entities || rec.entity_results) as Array<Record<string, unknown>> || [])
+      .filter(e => e && (e.text || e.entity || e.name))
+      .map((e, index) =>
+        `(${esc(recordTitle(rec))}, ${esc(e.entity_id || e.id || `E${index + 1}`)}, ${esc(e.text || e.entity || e.name)}, ${esc(e.entity_type || e.type || '')}, ${e.start ?? 'NULL'}, ${e.end ?? 'NULL'}, ${esc(e.context || null)}, ${e.confidence ?? 'NULL'})`))
   const sql = [
     '-- 通用领域实体识别结果（general-ner）',
     '-- 建表模板（首次导入执行一次，已存在则跳过）：',
@@ -2132,13 +2385,39 @@ function downloadNerSql() {
   downloadMenuOpen.value = false
 }
 
-function downloadAbstractMoveDatabase() {
+function downloadRelationRdf() {
   const data = (result.value as Record<string, unknown>)?.data as Record<string, unknown> | undefined
-  const title = ((data?.document as Record<string, unknown>)?.title as string) || ''
-  const moves = ((data?.moves as Array<Record<string, unknown>>) || []).filter(m => m && m.text)
+  const triples = ((data?.relation_triples || data?.triples) as Array<Record<string, unknown>>) || []
+  const esc = (v: unknown) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+  // 实体 URI：以实体名为本地名（非法字符转下划线），关系为属性
+  const uri = (name: unknown) => 'sem:' + String(name || '').replace(/[^\w\u4e00-\u9fff]+/g, '_')
+  const items = triples.map(t =>
+    `  <sem:Statement rdf:about="sem:stmt_${esc(t.triple_id || '')}">
+    <sem:subject rdf:resource="${uri(t.subject)}"/>
+    <sem:predicate rdf:resource="sem:rel_${String(t.relation || '').replace(/[^\w\u4e00-\u9fff]+/g, '_')}"/>
+    <sem:object rdf:resource="${uri(t.object)}"/>
+    <rdfs:label>${esc(t.subject)} —${esc(t.relation)}→ ${esc(t.object)}</rdfs:label>
+  </sem:Statement>`).join('\n')
+  const rdf = `<?xml version="1.0" encoding="UTF-8"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+         xmlns:rdfs="http://www.w3.org/2000/01/rdf-schema#"
+         xmlns:sem="http://example.org/semantic-toolkit/relation#">
+${items}
+</rdf:RDF>`
+  const blob = new Blob(['\ufeff' + rdf], { type: 'application/rdf+xml;charset=utf-8' })
+  const url = URL.createObjectURL(blob); const a = document.createElement('a')
+  a.href = url; a.download = `${props.toolId}_result.rdf`; a.click(); URL.revokeObjectURL(url)
+  downloadMenuOpen.value = false
+}
+
+function downloadAbstractMoveDatabase() {
+  // 2026-10-18：批量信封逐篇解包（此前批量只剩建表语句）
   const esc = (v: unknown) => v === null || v === undefined ? 'NULL' : `'${String(v).replace(/'/g, "''")}'`
-  const rows = moves.map(m =>
-    `(${esc(title)}, ${esc(m.label)}, ${esc(m.text)}, ${m.start ?? 'NULL'}, ${m.end ?? 'NULL'}, ${m.confidence ?? 'NULL'})`)
+  const rows = downloadResultRecords().flatMap(rec =>
+    ((rec.moves as Array<Record<string, unknown>>) || [])
+      .filter(m => m && m.text)
+      .map(m =>
+        `(${esc(recordTitle(rec))}, ${esc(m.label)}, ${esc(m.text)}, ${m.start ?? 'NULL'}, ${m.end ?? 'NULL'}, ${m.confidence ?? 'NULL'})`))
   const sql = [
     '-- 中文摘要语步识别结果（zh-abstract-move）',
     '-- 建表模板（首次导入执行一次，已存在则跳过）：',
@@ -2326,7 +2605,7 @@ function downloadResult() {
           </template>
 
           <template v-else-if="toolId === 'cluster-label' && mode === 'batch-text'">
-            <div class="settings-card"><div class="settings-title"><b>可选标签生成参数</b><span>可选标签长度、语言与差异阈值</span></div><div class="three-column"><div class="field"><label><span class="label-main">标签长度限制</span></label><input v-model="labelLengthLimit" class="input" type="number" min="1" /></div><div class="field"><label><span class="label-main">语言类型</span></label><AppSelect v-model="labelLanguageType" :options="labelLanguageTypeOptions" /></div><div class="field"><label><span class="label-main">差异度阈值</span></label><div class="numeric-stepper"><input v-model="form.threshold" class="input numeric-stepper-input" type="text" inputmode="none" readonly aria-label="差异度阈值" /><span class="numeric-stepper-controls"><button type="button" aria-label="增加差异度阈值" :disabled="Number(form.threshold) >= 1" @click="adjustThreshold(1)">▲</button><button type="button" aria-label="减小差异度阈值" :disabled="Number(form.threshold) <= 0" @click="adjustThreshold(-1)">▼</button></span></div></div></div></div>
+            <div class="settings-card"><div class="settings-title"><b>可选标签生成参数</b><span>阈值默认自动：不做差异化优化、以模型生成结果为准；调至数值档（0-1）时低于阈值的标签将被强制优化到达标</span></div><div class="three-column"><div class="field"><label><span class="label-main">标签长度限制</span></label><input v-model="labelLengthLimit" class="input" type="number" min="1" /></div><div class="field"><label><span class="label-main">语言类型</span></label><AppSelect v-model="labelLanguageType" :options="labelLanguageTypeOptions" /></div><div class="field"><label><span class="label-main">差异度阈值</span></label><div class="numeric-stepper"><input :value="form.threshold === 'auto' ? '自动确定' : String(form.threshold)" class="input numeric-stepper-input" type="text" inputmode="none" readonly aria-label="差异度阈值" /><span class="numeric-stepper-controls"><button type="button" aria-label="增加差异度阈值" title="增加（从自动确定进入 0；1 时到顶）" :disabled="form.threshold === THRESHOLD_LADDER[THRESHOLD_LADDER.length - 1]" @click="adjustThreshold(1)">▲</button><button type="button" aria-label="减小差异度阈值" title="减小（0 时退回自动确定）" :disabled="form.threshold === 'auto'" @click="adjustThreshold(-1)">▼</button></span></div></div></div></div>
           </template>
 
           <template v-else-if="toolId === 'structured-review' && mode === 'batch-text'">
@@ -2413,6 +2692,16 @@ function downloadResult() {
           </template>
           <template v-else-if="mode === 'file' && toolId !== 'relation-extract'">
             <div class="field single-file-field"><label><span class="label-main"><span class="required-mark">*</span> {{ textInputLabel }}文件</span><small>本次只处理一个文件</small></label><label class="upload-zone single-file-upload-zone" @dragover.prevent @drop.prevent="handleFileDrop($event, false)"><input type="file" accept=".pdf,.docx,.txt" @change="handleFileSelection($event, false)" /><span class="upload-icon">⇧</span><b>选择一个文件或拖拽到此处</b><small>支持 PDF、DOCX、TXT，单文件最大 50 MB</small></label><div v-if="uploadedFiles.length" class="selected-file-list single-file-list"><article v-for="item in uploadedFiles.slice(0,1)" :key="item.id" class="selected-file-row"><i>1</i><div class="file-name-cell"><b>{{ item.name }}</b><small>{{ formatFileSize(item.size) }}</small></div><span class="parse-ring" :data-state="item.parseState" :style="item.parseState === 'uploading' ? `--p:${item.parseProgress}%` : ''"><i v-if="item.parseState === 'uploading'">{{ item.parseProgress }}%</i><i v-else-if="item.parseState === 'parsing'">…</i><i v-else-if="item.parseState === 'done'">✓</i><i v-else-if="item.parseState === 'error'">✗</i><i v-else>·</i></span><span v-if="item.parseState === 'done'" class="parse-text ok">上传完成</span><button v-else-if="item.parseState === 'error'" class="parse-text err" type="button" :title="item.parseError" @click="retryParse(item)">{{ parseFailLabel(item) }}，点击重试</button><span v-else class="parse-text">{{ item.parseState === 'parsing' ? '解析中' : item.parseState === 'uploading' ? '上传中' : '排队中' }}</span><button class="ghost-btn danger" type="button" @click="removeUploadedFile(item.id)">移除</button></article></div></div>
+            <!-- 引用工具单文件（2026-10-18 用户定稿）：解析完成即自动提取引用句卡片，
+                 不展示文献全文；卡片可核对修改，提交走信任卡片路径 -->
+            <div v-if="toolId.startsWith('citation-') && citationCards.length" class="citation-structured-input citation-file-cards-v759">
+              <div class="field"><label><span class="label-main citation-label"><span class="required-mark">*</span> 引用句解析</span><small>已从解析文本自动提取 {{ citationExtractedCount }} 条引用句（完整一整句为一条），可核对修改后提交</small></label></div>
+              <div v-for="(card, index) in citationCards" :key="card.id" class="document-card citation-card">
+                <div class="document-card-head"><b>引用句 {{ index + 1 }}</b><button class="ghost-btn danger" type="button" @click="removeCitationCard(card.id)">删除</button></div>
+                <div class="field"><label><span class="label-main"><span class="required-mark">*</span> 引用句文本</span></label><textarea v-model="card.sentence" class="textarea compact" placeholder="包含引文标记的引用句" @input="markCitationCardsEdited"></textarea></div>
+                <div class="two-column"><div class="field"><label><span class="label-main"><span class="required-mark">*</span> 引用句上文</span></label><textarea v-model="card.previousContext" class="textarea compact citation-context-area" placeholder="引用句前文" @input="markCitationCardsEdited"></textarea></div><div class="field"><label><span class="label-main"><span class="required-mark">*</span> 引用句下文</span></label><textarea v-model="card.nextContext" class="textarea compact citation-context-area" placeholder="引用句后文" @input="markCitationCardsEdited"></textarea></div></div>
+              </div>
+            </div>
           </template>
           <template v-else-if="mode === 'batch' && toolId !== 'relation-extract'">
             <div class="special-panel batch-file-panel">
@@ -2427,7 +2716,7 @@ function downloadResult() {
                     <div class="selected-file-summary"><span class="parse-ring" :data-state="item.parseState" :style="item.parseState === 'uploading' ? `--p:${item.parseProgress}%` : ''"><i v-if="item.parseState === 'uploading'">{{ item.parseProgress }}%</i><i v-else-if="item.parseState === 'parsing'">…</i><i v-else-if="item.parseState === 'done'">✓</i><i v-else-if="item.parseState === 'error'">✗</i><i v-else>·</i></span><span v-if="item.parseState === 'done'" class="parse-text ok">上传完成（{{ item.parsedChars }} 字）</span><button v-else-if="item.parseState === 'error'" class="parse-text err" type="button" :title="item.parseError" @click="retryParse(item)">{{ parseFailLabel(item) }}，点击重试</button><span v-else class="parse-text">{{ item.parseState === 'parsing' ? '解析中' : item.parseState === 'uploading' ? '上传中' : '排队中' }}</span></div>
                     <div class="settings-title review-metadata-title"><b>文献元数据</b><span>题名自动解析，其余可编辑</span></div>
                     <div class="two-column review-document-meta-grid-v637">
-                      <div class="field"><label><span class="label-main"><span class="required-mark">*</span> 文献编号</span></label><input v-model="item.documentId" class="input" placeholder="例如：DOC001" /></div>
+                      <div class="field"><label><span class="label-main">文献编号</span><small>自动</small></label><input v-model="item.documentId" class="input" placeholder="解析后自动生成（DOC001）" /></div>
                       <div class="field"><label><span class="label-main"><span class="required-mark">*</span> 题名</span></label><input v-model="item.title" class="input" maxlength="300" placeholder="解析后自动填充" /><small v-if="item.parsedTitle" class="char-count-v755">已自动解析</small></div>
                       <div class="field"><label><span class="label-main">作者</span></label><input v-model="item.authors" class="input" placeholder="可选" /></div>
                       <div class="field"><label><span class="label-main">发表时间</span></label><YearPicker v-model="item.publicationDate" /></div>
@@ -2440,11 +2729,11 @@ function downloadResult() {
                   <article v-for="(item,index) in uploadedFiles" :key="item.id" class="document-card deep-cluster-file-card">
                     <div class="document-card-head"><b>文件 {{ index + 1 }} · {{ item.name }}</b><button class="ghost-btn danger" type="button" @click="removeUploadedFile(item.id)">移除</button></div>
                     <div class="selected-file-summary"><span class="parse-ring" :data-state="item.parseState" :style="item.parseState === 'uploading' ? `--p:${item.parseProgress}%` : ''"><i v-if="item.parseState === 'uploading'">{{ item.parseProgress }}%</i><i v-else-if="item.parseState === 'parsing'">…</i><i v-else-if="item.parseState === 'done'">✓</i><i v-else-if="item.parseState === 'error'">✗</i><i v-else>·</i></span><span v-if="item.parseState === 'done'" class="parse-text ok">上传完成</span><button v-else-if="item.parseState === 'error'" class="parse-text err" type="button" :title="item.parseError" @click="retryParse(item)">{{ parseFailLabel(item) }}，点击重试</button><span v-else class="parse-text">{{ item.parseState === 'parsing' ? '解析中' : item.parseState === 'uploading' ? '上传中' : '排队中' }}</span></div>
-                    <div class="settings-title deep-cluster-metadata-title"><b>文献元数据</b><span>由用户填写，与当前文件一一关联</span></div>
+                    <div class="settings-title deep-cluster-metadata-title"><b>文献元数据</b><span>解析后自动填充，与当前文件一一关联；如有出入可修改</span></div>
                     <div class="two-column deep-cluster-metadata-grid">
-                      <div class="field"><label><span class="label-main"><span class="required-mark">*</span> 文献编号</span></label><input v-model="item.documentId" class="input" placeholder="例如：DOC001" /></div>
+                      <div class="field"><label><span class="label-main">文献编号</span><small>自动</small></label><input v-model="item.documentId" class="input" placeholder="解析后自动生成（DOC001）" /></div>
                       <div class="field"><label><span class="label-main">发表时间</span><small>可选</small></label><YearPicker v-model="item.publicationDate" /></div>
-                      <div class="field"><label><span class="label-main"><span class="required-mark">*</span> 题名</span></label><input v-model="item.title" class="input" maxlength="300" placeholder="请输入题名" /><small class="char-count-v755">{{ smartCount(item.title) }}/50</small></div>
+                      <div class="field"><label><span class="label-main">题名</span><small>自动解析</small></label><input v-model="item.title" class="input" maxlength="300" placeholder="解析后自动填充" /><small v-if="item.parsedTitle" class="char-count-v755">已自动解析</small></div>
                       <div class="field"><label><span class="label-main">作者</span><small>可选</small></label><input v-model="item.authors" class="input" placeholder="多人使用逗号分隔" /></div>
                       <div class="field"><label><span class="label-main">文献来源</span><small>可选</small></label><input v-model="item.source" class="input" placeholder="期刊、会议、报告或其他来源" /></div>
                       <div class="field"><label><span class="label-main">关键词</span><small>可选</small></label><input v-model="item.keywords" class="input" placeholder="多个关键词使用逗号分隔" /></div>
@@ -2454,6 +2743,49 @@ function downloadResult() {
                 <template v-else>
                   <article v-for="(item,index) in uploadedFiles" :key="item.id" class="selected-file-row"><i>{{ index + 1 }}</i><div class="file-name-cell"><b>{{ item.name }}</b><small>{{ formatFileSize(item.size) }}</small></div><span class="parse-ring" :data-state="item.parseState" :style="item.parseState === 'uploading' ? `--p:${item.parseProgress}%` : ''"><i v-if="item.parseState === 'uploading'">{{ item.parseProgress }}%</i><i v-else-if="item.parseState === 'parsing'">…</i><i v-else-if="item.parseState === 'done'">✓</i><i v-else-if="item.parseState === 'error'">✗</i><i v-else>·</i></span><span v-if="item.parseState === 'done'" class="parse-text ok">上传完成</span><button v-else-if="item.parseState === 'error'" class="parse-text err" type="button" :title="item.parseError" @click="retryParse(item)">{{ parseFailLabel(item) }}，点击重试</button><span v-else class="parse-text">{{ item.parseState === 'parsing' ? '解析中' : item.parseState === 'uploading' ? '上传中' : '排队中' }}</span><button class="ghost-btn danger" type="button" @click="removeUploadedFile(item.id)">移除</button></article>
                 </template>
+              </div>
+              <!-- 引用工具批量文件（2026-10-18 用户定稿）：引用句解析独立于待处理
+                   文件队列——每篇解析完成自动提取整句卡片，可核对修改后提交；
+                   提交按文件顺序对位走信任卡片路径 -->
+              <!-- 每个文件一个独立的引用句解析框（2026-10-18 用户定稿：批量 N 个
+                   文件 = N 个框，分别展示各文件的解析结果，不混在一个框里） -->
+              <div v-for="item in uploadedFiles.filter(f => fileCitationCards[f.id] && fileCitationCards[f.id].length)" :key="item.id" class="special-panel citation-batch-parse-panel-v759">
+                <div class="special-panel-head citation-file-panel-title-v759"><strong>引用句解析</strong><span class="citation-file-name-v759" :title="item.name">{{ item.name }}（{{ fileCitationCards[item.id].length }} 条）</span></div>
+                <div class="citation-structured-input citation-file-cards-v759">
+                  <div v-for="(card, cIndex) in fileCitationCards[item.id]" :key="card.id" class="document-card citation-card">
+                    <div class="document-card-head"><b>引用句 {{ cIndex + 1 }}</b><button class="ghost-btn danger" type="button" @click="removeFileCitationCard(item.id, card.id)">删除</button></div>
+                    <div class="field"><label><span class="label-main"><span class="required-mark">*</span> 引用句文本</span></label><textarea v-model="card.sentence" class="textarea compact" placeholder="包含引文标记的引用句"></textarea></div>
+                    <div class="two-column"><div class="field"><label><span class="label-main"><span class="required-mark">*</span> 引用句上文</span></label><textarea v-model="card.previousContext" class="textarea compact citation-context-area" placeholder="引用句前文"></textarea></div><div class="field"><label><span class="label-main"><span class="required-mark">*</span> 引用句下文</span></label><textarea v-model="card.nextContext" class="textarea compact citation-context-area" placeholder="引用句后文"></textarea></div></div>
+                  </div>
+                  <!-- 该文件的引用元数据（2026-10-18 用户定稿：各文件自带元数据区，
+                       粘贴或上传条目，与其他输入模式一致） -->
+                  <div class="settings-title citation-file-meta-title-v759"><b>引用元数据</b><span>选填；粘贴或上传该文件的参考文献条目（每行一条）自动解析</span></div>
+                  <div class="citation-file-meta-input-row-v759">
+                    <!-- 与单文本"被引文献元数据"同款：粘贴条目 / 上传条目 切换 -->
+                    <div class="citation-reference-source-switch" role="radiogroup" :aria-label="item.name + ' 参考文献条目提供方式'">
+                      <button type="button" :class="{ active: ensureFileMeta(item.id).sourceMode === 'paste' }" @click="ensureFileMeta(item.id).sourceMode = 'paste'">粘贴条目</button>
+                      <button type="button" :class="{ active: ensureFileMeta(item.id).sourceMode === 'upload' }" @click="ensureFileMeta(item.id).sourceMode = 'upload'">上传条目</button>
+                    </div>
+                    <div v-if="ensureFileMeta(item.id).sourceMode === 'paste'" class="field full">
+                      <textarea :value="ensureFileMeta(item.id).raw" class="textarea compact" rows="3" placeholder="每行一条参考文献条目，自动解析为引用元数据" @input="(e: Event) => { ensureFileMeta(item.id).raw = (e.target as HTMLTextAreaElement).value; onFileMetaInput(item.id) }"></textarea>
+                    </div>
+                    <div v-else class="resource-upload-wrap">
+                      <label class="resource-upload-zone citation-reference-upload-zone">
+                        <input type="file" accept=".txt,.json,.jsonl,.csv" @change="(e: Event) => handleFileMetaUpload(item.id, e)" />
+                        <span>⇧</span><b>{{ ensureFileMeta(item.id).uploadName || '点击上传引用元数据条目' }}</b><small>支持 TXT/JSON/JSONL/CSV</small>
+                      </label>
+                      <button v-if="ensureFileMeta(item.id).uploadName" class="hover-copy-btn resource-cancel-btn" type="button" @click="() => { ensureFileMeta(item.id).uploadName = undefined; ensureFileMeta(item.id).raw = ''; ensureFileMeta(item.id).entries = [] }">✕ 取消</button>
+                    </div>
+                  </div>
+                  <small v-if="ensureFileMeta(item.id).parsing" class="parse-text">元数据解析中…</small>
+                  <small v-else-if="ensureFileMeta(item.id).error" class="parse-text err">{{ ensureFileMeta(item.id).error }}</small>
+                  <div v-for="(entry, mIndex) in ensureFileMeta(item.id).entries" :key="mIndex" class="citation-metadata-entry citation-file-meta-entry-v759">
+                    <div class="citation-metadata-entry-head"><b>参考文献{{ entry.reference_index ? `[${entry.reference_index}]` : ` ${mIndex + 1}` }}</b><button class="ghost-btn danger" type="button" @click="removeFileMetaEntry(item.id, mIndex)">删除</button></div>
+                    <div class="two-column"><div class="field"><label><span class="label-main">作者</span></label><input v-model="entry.authorsText" class="input" placeholder="多人分号分隔" /></div><div class="field"><label><span class="label-main">题名</span></label><input v-model="entry.title" class="input" /></div></div>
+                    <div class="two-column"><div class="field"><label><span class="label-main">年份</span></label><input v-model="entry.year" class="input" /></div><div class="field"><label><span class="label-main">来源</span></label><input v-model="entry.venue" class="input" /></div></div>
+                    <div class="field"><label><span class="label-main">DOI</span><small>选填</small></label><input v-model="entry.doi" class="input" placeholder="例如：10.xxxx/xxxxx" /></div>
+                  </div>
+                </div>
               </div>
               <div v-if="toolId === 'deep-cluster'" class="two-column deep-cluster-metadata-grid deep-cluster-anchor-grid">
                 <div class="field full"><label><span class="label-main">训练样本与人工标注类目标签数据</span><small>可选</small></label>
@@ -2498,7 +2830,7 @@ function downloadResult() {
 
       <div class="test-card response-card">
         <div v-if="languageMismatch" class="info-banner warning" style="margin:0 0 10px"><b>语言不匹配提示</b><span>{{ languageMismatch }}</span></div>
-        <div class="test-card-header"><div class="test-card-title">响应结果</div><div class="response-card-actions-v645"><div class="download-menu-wrap-v751"><button id="downloadResultBtnV732" class="ghost-btn" :disabled="!hasResult" @click="toggleDownloadMenu"><ResultActionIcon kind="download" />下载结果</button><div v-if="downloadMenuOpen" class="download-menu-v751"><button type="button" class="download-menu-item-v751" @click="downloadResult">JSON</button><button v-if="toolId === 'zh-classify' || toolId === 'en-classify'" type="button" class="download-menu-item-v751" @click="downloadClassificationCsv">CSV</button><button v-else-if="toolId === 'zh-keyword' || toolId === 'en-keyword'" type="button" class="download-menu-item-v751" @click="downloadKeywordCsv">CSV</button><button v-else-if="toolId === 'citation-sentiment'" type="button" class="download-menu-item-v751" @click="downloadCitationCsv">CSV</button><button v-else-if="toolId === 'general-ner'" type="button" class="download-menu-item-v751" @click="downloadNerCsv">CSV</button><button v-else-if="toolId !== 'definition-detect'" type="button" class="download-menu-item-v751" @click="downloadAbstractMoveCsv">CSV</button><button v-if="toolId === 'en-classify'" type="button" class="download-menu-item-v751" @click="downloadClassificationXml">XML</button><button v-if="toolId === 'en-keyword'" type="button" class="download-menu-item-v751" @click="downloadKeywordXml">XML</button><button v-if="toolId === 'general-ner'" type="button" class="download-menu-item-v751" @click="downloadNerSql">数据库</button><button v-if="toolId === 'zh-abstract-move'" type="button" class="download-menu-item-v751" @click="downloadAbstractMoveDatabase">数据库</button></div></div><button v-if="canVisualize" id="viewVisualizationBtnV645" class="outline-btn visual-btn" :disabled="!hasResult" @click="emit('visualize', result)"><ResultActionIcon kind="visualize" />查看可视化效果</button><button id="clearBtn" class="clear-result-link" @click="clearResult"><ResultActionIcon kind="clear" />清除结果</button></div></div>
+        <div class="test-card-header"><div class="test-card-title">响应结果</div><div class="response-card-actions-v645"><div class="download-menu-wrap-v751"><button id="downloadResultBtnV732" class="ghost-btn" :disabled="!hasResult" @click="toggleDownloadMenu"><ResultActionIcon kind="download" />下载结果</button><div v-if="downloadMenuOpen" class="download-menu-v751"><button type="button" class="download-menu-item-v751" @click="downloadResult">JSON</button><button v-if="toolId === 'zh-classify' || toolId === 'en-classify'" type="button" class="download-menu-item-v751" @click="downloadClassificationCsv">CSV</button><button v-else-if="toolId === 'zh-keyword' || toolId === 'en-keyword'" type="button" class="download-menu-item-v751" @click="downloadKeywordCsv">CSV</button><button v-else-if="toolId === 'citation-sentiment'" type="button" class="download-menu-item-v751" @click="downloadCitationCsv">CSV</button><button v-else-if="toolId === 'general-ner'" type="button" class="download-menu-item-v751" @click="downloadNerCsv">CSV</button><!-- 2026-10-21 用户定稿：实体关系识别下载仅 JSON+RDF（不进 CSV 兜底，也不重复 JSON） --><button v-else-if="toolId !== 'definition-detect' && toolId !== 'relation-extract'" type="button" class="download-menu-item-v751" @click="downloadAbstractMoveCsv">CSV</button><button v-if="toolId === 'relation-extract'" type="button" class="download-menu-item-v751" @click="downloadRelationRdf">RDF</button><button v-if="toolId === 'en-classify'" type="button" class="download-menu-item-v751" @click="downloadClassificationXml">XML</button><button v-if="toolId === 'en-keyword'" type="button" class="download-menu-item-v751" @click="downloadKeywordXml">XML</button><button v-if="toolId === 'general-ner'" type="button" class="download-menu-item-v751" @click="downloadNerSql">数据库</button><button v-if="toolId === 'zh-abstract-move'" type="button" class="download-menu-item-v751" @click="downloadAbstractMoveDatabase">数据库</button></div></div><button v-if="canVisualize" id="viewVisualizationBtnV645" class="outline-btn visual-btn" :disabled="!hasResult" @click="emit('visualize', result)"><ResultActionIcon kind="visualize" />查看可视化效果</button><button id="clearBtn" class="clear-result-link" @click="clearResult"><ResultActionIcon kind="clear" />清除结果</button></div></div>
         <div class="response-result-body hover-copy-box"><pre v-if="hasResult" class="console">{{ pretty(result) }}</pre><div v-else-if="running && runProgress" class="console live-progress"><div class="lp-summary"><b>正在处理 {{ runProgress.total }} 篇</b><span>已完成 {{ runProgress.success_count + runProgress.failed_count }}/{{ runProgress.total }}（成功 {{ runProgress.success_count }}<template v-if="runProgress.failed_count">，失败 {{ runProgress.failed_count }}</template>）· 累计 {{ runProgress.elapsed }}s</span></div><div class="lp-rows"><div v-for="it in runProgress.items" :key="it.index" class="lp-row" :data-st="it.status"><i>{{ it.index + 1 }}</i><span class="lp-name" :title="it.file_name">{{ it.file_name }}</span><template v-if="it.status === 'succeeded'"><b class="lp-ok">✓</b><span class="lp-time">{{ (it.elapsed_ms / 1000).toFixed(1) }}s</span></template><template v-else-if="it.status === 'failed'"><b class="lp-err">✗</b><span class="lp-time">失败</span></template><template v-else><b class="lp-run">…</b><span class="lp-time">{{ (it.elapsed_ms / 1000).toFixed(1) }}s</span></template></div></div></div><div v-else-if="requestError" class="console placeholder request-error">{{ requestError }}</div><div v-else class="console placeholder">等待测试执行...</div></div>
       </div>
     </div>

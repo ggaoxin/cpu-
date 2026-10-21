@@ -83,8 +83,8 @@ const resourceGroups: Record<string, { title: string; description: string; field
     title: '科研实体语料配置',
     description: '科研语料与标注数据配套使用',
     fields: [
-      { key: 'multi_domain_scientific_corpus', label: '多领域科研语料', description: '可选上传', placeholder: '请选择多领域科研语料', required: false },
-      { key: 'manually_labeled_data', label: '人工标注数据', description: '可选上传', placeholder: '请选择人工标注数据', required: false },
+      { key: 'multi_domain_scientific_corpus', label: '多领域科研语料', description: '标准词映射（术语簇）', placeholder: '请选择多领域科研语料', required: false },
+      { key: 'manually_labeled_data', label: '人工标注数据', description: '标注样本（few-shot 辅助识别）', placeholder: '请选择人工标注数据', required: false },
     ],
   },
   'domain-ner': {
@@ -136,7 +136,13 @@ const requestPayload = computed<Record<string, unknown>>(() => {
   if (props.toolId === 'rq-detect') payload.text_format_requirement = textFormatRequirement.value
 
   if (props.toolId === 'citation-sentiment' || props.toolId === 'citation-intent') {
-    if (props.mode === 'text') {
+    if (props.mode === 'text' || props.mode === 'file') {
+      // 参考文献原始条目随请求透传（2026-10-19 对齐：文档参数表有
+      // reference_entries 而在线测试从未发送——粘贴/上传的条目原文
+      // 与解析出的 citation_metadata 一并提供，后端作判定辅助因素）
+      if (citationRawReference.value.trim()) {
+        payload.reference_entries = citationRawReference.value.trim()
+      }
       payload.citation_metadata = citationMetadataList.value.map(entry => ({
         citation_marker: entry.reference_index ? `[${entry.reference_index}]` : '',
         reference_index: entry.reference_index,
@@ -225,7 +231,14 @@ let _refParseTimer: ReturnType<typeof setTimeout> | null = null
 watch(citationRawReference, (val) => {
   if (_refParseTimer) clearTimeout(_refParseTimer)
   const raw = val.trim()
-  if (!raw) return
+  if (!raw) {
+    // 原文清空 → 已解析的元数据同步清空（2026-10-19 用户反馈：删掉内容
+    // 后元数据残留；与批量文本/批量文件的清空行为对齐）
+    citationMetadataList.value = []
+    citationParseState.value = 'idle'
+    citationParseError.value = ''
+    return
+  }
   _refParseTimer = setTimeout(() => { parseCitationReference() }, 800)
 })
 
@@ -300,10 +313,10 @@ const resourceFieldHints: Record<string, string> = {
   clc_labeled_data: '[\n  {"clc_code":"G818.2","clc_name":"体育馆","parent_code":"G818"}\n]',
   domain_terminology_library: '[\n  {"canonical":"structural health monitoring","variants":["SHM","structural monitoring"]}\n]',
   manually_labeled_training_data: '[\n  {"text":"示例文本","label":"类目名"}\n]',
-  manually_labeled_data: '[\n  {"canonical":"卷积神经网络","canonical_en":"convolutional neural network","type":"METHOD","variants":["CNN","卷积网络"]}\n]',
+  manually_labeled_data: '[\n  {"text":"本文采用卷积神经网络提取特征。","entities":[{"text":"卷积神经网络","type":"METHOD"}]}\n]',
   domain_labeled_training_data: '[\n  {"text":"钙通道阻滞剂常用于高血压治疗。","entities":[{"text":"钙通道阻滞剂","type":"DRUG_CLASS"}]}\n]',
   general_domain_annotated_corpus: '[\n  {"text":"刘亭亭在南京使用PEER数据库开展研究。","entities":[{"text":"刘亭亭","type":"PERSON"},{"text":"南京","type":"LOCATION"}]}\n]',
-  multi_domain_scientific_corpus: '[\n  {"text":"本文采用卷积神经网络提取特征。","entities":[{"text":"卷积神经网络","type":"METHOD"}]}\n]',
+  multi_domain_scientific_corpus: '[\n  {"canonical":"卷积神经网络","variants":["CNN","卷积网络"],"canonical_en":"convolutional neural network"}\n]',
   training_samples: '[\n  {"title":"文献题名","text":"文献正文……","category":"人工标注类目"}\n]',
   manually_labeled_category_data: '[\n  {"document_id":"DOC001","category":"人工标注类目"}\n]',
   domain_classification_rules: '[\n  {"clc_code":"R318.04","clc_name":"生物信息、生物控制","parent_code":"R318"}\n]',
@@ -467,10 +480,10 @@ watchEffect(() => emit('update:payload', requestPayload.value))
     
   </div>
 
-  <div v-if="(toolId === 'citation-sentiment' || toolId === 'citation-intent') && mode === 'text'" class="settings-card requirement-supplement-card citation-metadata-card">
-    <div class="settings-title"><b>被引文献元数据</b><span>{{ mode === 'text' || mode === 'batch-text' ? '由用户填写或上传' : '从文件参考文献列表自动解析' }}</span></div>
+  <div v-if="(toolId === 'citation-sentiment' || toolId === 'citation-intent') && (mode === 'text' || mode === 'file')" class="settings-card requirement-supplement-card citation-metadata-card">
+    <div class="settings-title"><b>被引文献元数据</b><span>{{ mode === 'batch' ? '从文件参考文献列表自动解析' : '由用户填写或上传，选填' }}</span></div>
 
-    <div v-if="mode === 'text'" class="citation-manual-metadata-panel">
+    <div v-if="mode === 'text' || mode === 'file'" class="citation-manual-metadata-panel">
       <div class="citation-metadata-section-head"><b>参考文献原始条目</b><span>选填；可选择粘贴或上传，提供时作为判定辅助因素</span></div>
       <div class="citation-reference-parser">
         <div class="citation-reference-source-switch" role="radiogroup" aria-label="参考文献条目提供方式">
@@ -490,7 +503,7 @@ watchEffect(() => emit('update:payload', requestPayload.value))
             <button v-if="citationUploadName" class="hover-copy-btn resource-cancel-btn" type="button" @click="clearCitationReferenceFile">✕ 取消</button>
           </div>
         <div class="citation-parser-action-row">
-          <span v-if="citationParsing" class="citation-parse-status">解析中…（大模型解析多条条目约需数秒）</span>
+          <span v-if="citationParsing" class="citation-parse-status">解析中…（多条条目约需数秒）</span>
           <span v-else-if="citationParseState === 'empty'" class="citation-parse-status warning">! {{ citationParseError || '请先粘贴或上传参考文献条目' }}</span>
         </div>
       </div>
@@ -500,7 +513,7 @@ watchEffect(() => emit('update:payload', requestPayload.value))
           <div class="citation-metadata-form-grid">
             <div class="field"><label><span class="label-main">发表年份</span></label><input v-model="entry.year" class="input" placeholder="例如：2024" /></div>
             <div class="field"><label><span class="label-main">作者</span></label><input v-model="entry.authorsText" class="input" placeholder="多个作者用分号分隔" /></div>
-            <div class="field"><label><span class="label-main"><span class="required-mark">*</span> 文献题名</span></label><input v-model="entry.title" class="input" placeholder="请输入被引文献题名" /><small class="char-count-v755">{{ entry.title.length }}/50</small></div>
+            <div class="field"><label><span class="label-main">文献题名</span></label><input v-model="entry.title" class="input" placeholder="请输入被引文献题名" /><small class="char-count-v755">{{ entry.title.length }}/50</small></div>
             <div class="field"><label><span class="label-main">期刊或会议</span></label><input v-model="entry.venue" class="input" placeholder="请输入期刊或会议名称" /></div>
             <div class="field"><label><span class="label-main">DOI</span><small>选填</small></label><input v-model="entry.doi" class="input" placeholder="例如：10.xxxx/xxxxx" /></div>
           </div>
@@ -561,11 +574,11 @@ watchEffect(() => emit('update:payload', requestPayload.value))
         
         <p v-if="resourceSaveError" class="anchor-format-hint" style="color:#c0392b">{{ resourceSaveError }}</p>
         <p v-if="resourceSaveNotice" class="anchor-format-hint">{{ resourceSaveNotice }}</p>
-        <p v-if="resourceProbes[field.key]?.status === 'checking'" class="anchor-format-hint">⏳ 正在解析资源文件（结构非标准时将自动用大模型整理）…</p>
-        <p v-if="resourceProbes[field.key]?.status === 'ready'" class="anchor-format-hint" style="color:#1e8e3e">✓ 资源已就绪{{ resourceProbes[field.key]?.rows != null ? ` · 已解析 ${resourceProbes[field.key]?.rows} 条` : '' }}{{ resourceProbes[field.key]?.normalizedBy === 'glm' ? '（大模型已整理为标准格式，提交时直接复用）' : '' }}</p>
-        <div v-if="resourceProbes[field.key]?.indexStatus" style="display:flex;align-items:center;gap:10px;padding:4px 0;">
+        <p v-if="resourceProbes[field.key]?.status === 'checking'" class="anchor-format-hint">⏳ 正在解析资源文件（结构非标准时将自动整理）…</p>
+        <p v-if="resourceProbes[field.key]?.status === 'ready'" class="anchor-format-hint" style="color:#1e8e3e">✓ 资源已就绪{{ resourceProbes[field.key]?.rows != null ? ` · 已解析 ${resourceProbes[field.key]?.rows} 条` : '' }}{{ resourceProbes[field.key]?.normalizedBy === 'glm' ? '（已自动整理为标准格式，提交时直接复用）' : '' }}</p>
+        <div v-if="resourceProbes[field.key]?.indexStatus" class="resource-index-status" style="display:flex;align-items:center;gap:10px;padding:4px 0;">
           <span class="parse-ring" :data-state="resourceProbes[field.key]?.indexStatus === 'done' ? 'done' : resourceProbes[field.key]?.indexStatus === 'failed' ? 'error' : 'parsing'" :style="`--p:${resourceProbes[field.key]?.indexProgress || 0}%`"><i>{{ resourceProbes[field.key]?.indexStatus === 'done' ? '✓' : resourceProbes[field.key]?.indexStatus === 'failed' ? '✗' : (resourceProbes[field.key]?.indexProgress || 0) + '%' }}</i></span>
-          <span v-if="resourceProbes[field.key]?.indexStatus === 'done'" class="parse-text ok clc-progress-text">分类知识库构建完成，提交即用用户体系分类</span>
+          <span v-if="resourceProbes[field.key]?.indexStatus === 'done'" class="parse-text ok clc-progress-text">分类知识库构建完成，提交后即按您的规则体系分类</span>
           <span v-else-if="resourceProbes[field.key]?.indexStatus === 'failed'" class="parse-text err clc-progress-text">分类知识库构建失败，可重新选文件重试</span>
           <span v-else class="parse-text clc-progress-text">构建分类知识库（bge 向量编码）{{ resourceProbes[field.key]?.indexProgress || 0 }}% —— 构建完成前暂不能提交在线测试</span>
         </div>

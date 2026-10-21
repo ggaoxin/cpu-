@@ -382,6 +382,11 @@ body.v690-general-ner-active .ner-results-table td,
   width: 100%;
   margin: 6px 0 4px;
 }
+/* 2026-10-20：上传控件/知识库构建进度同样必须跨全宽——未显式定位的块会被自动
+   放进第1列 max-content 窄轨道，把第2列的描述文字（"可选上传"）挤成竖排
+   （截图实测：已上传规则的左卡竖排、空右卡正常）。此前仅 citation 卡修过 */
+.requirement-resource-controls { grid-column: 1 / -1; }
+.requirement-resource-item > .resource-index-status { grid-column: 1 / -1; }
 .requirement-resource-summary span { flex: 0 0 auto; color: #53657c; font-weight: 700; }
 .requirement-resource-summary em { min-width: 0; color: #98a4b5; font-style: normal; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .database-source-notice { display: flex; align-items: center; gap: 10px; margin-top: 12px; padding: 11px 12px; color: #66758a; background: #f8fbff; border: 1px solid #dce7f6; border-radius: 9px; }
@@ -1558,7 +1563,7 @@ body.figma-ui-v717 .main-card {
   box-shadow: none !important;
 }
 
-.online-test-run-btn { gap: 8px !important; }
+.online-test-run-btn { gap: 8px !important; margin-right: 8px !important; }
 .online-test-run-icon { display: block; width: 16px; height: 16px; flex: 0 0 16px; }
 
 body.figma-ui-v717 .pill.ready {
@@ -1726,6 +1731,7 @@ body.figma-ui-v717 .reference-copy-btn {
   height: 38px !important;
   min-height: 0 !important;
   margin-left: auto !important;
+  margin-right: 8px !important;
   padding: 0 15px !important;
   align-items: center !important;
   justify-content: center !important;
@@ -2277,6 +2283,7 @@ body.figma-ui-v717 .code-box {
 }
 
 .response-card .response-card-actions-v645 {
+  padding-right: 8px;
   display: flex !important;
   flex-wrap: nowrap !important; /* 组内禁止逐按钮换行（2+1 的来源） */
   min-width: 0;
@@ -2420,16 +2427,77 @@ body.figma-ui-v717 .code-box {
 
 /* 中文摘要语步：下载结果格式菜单（2026-10-11）：点下载按钮弹出 JSON/CSV/数据库(SQL)选择 */
 .download-menu-wrap-v751 { position: relative; display: inline-flex; }
+/* 下载菜单：放大字级与阅读留白，图标仅为装饰；保留原有选项和交互。 */
 .download-menu-v751 {
-  position: absolute; top: calc(100% + 6px); right: 0; z-index: 40; min-width: 190px;
-  background: #fff; border: 1px solid #d3dfef; border-radius: 10px;
-  box-shadow: 0 12px 32px rgba(14, 26, 48, .16); padding: 6px; display: flex; flex-direction: column; gap: 2px;
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 50%;
+  right: auto;
+  z-index: 40;
+  box-sizing: border-box;
+  width: 160px;
+  max-width: calc(100vw - 144px);
+  height: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  background: #fff;
+  border: 1px solid #dbe5f2;
+  border-radius: 13px;
+  box-shadow: 0 10px 30px -8px rgba(37, 66, 108, .18), 0 2px 5px rgba(37, 66, 108, .04);
+  transform: translateX(-50%);
+  transform-origin: top center;
+  animation: download-menu-reveal 160ms cubic-bezier(.22, 1, .36, 1) both;
 }
-.download-menu-item-v751 {
-  border: 0; background: transparent; text-align: left; padding: 8px 12px; border-radius: 7px;
-  font-size: 13px; color: #1f3a5f; cursor: pointer; white-space: nowrap;
+body.figma-ui-v717 .response-card-actions-v645 .download-menu-item-v751 {
+  display: flex !important;
+  width: 100%;
+  height: 44px !important;
+  min-height: 44px !important;
+  max-height: 44px !important;
+  flex: 0 0 44px;
+  align-items: center;
+  justify-content: flex-start !important;
+  gap: 12px;
+  padding: 0 12px !important;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #304563;
+  font-family: inherit;
+  font-size: 14px !important;
+  font-weight: 500;
+  line-height: 20px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
 }
-.download-menu-item-v751:hover { background: #eef4fc; }
+.download-menu-item-v751::before {
+  content: '';
+  display: block;
+  width: 28px;
+  height: 30px;
+  flex: 0 0 28px;
+  border: 1px solid #dae7fa;
+  border-radius: 6px;
+  background: #edf4ff url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23536f98' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z'/%3E%3Cpath d='M14 3v5h5M9 13h6M9 17h4'/%3E%3C/svg%3E") center / 17px 17px no-repeat;
+  transition: transform 140ms cubic-bezier(.22, 1, .36, 1);
+}
+.download-menu-item-v751:nth-child(2)::before { background-color: #eff8f5; border-color: #dceee6; }
+.download-menu-item-v751:nth-child(3)::before { background-color: #f3f0fb; border-color: #e5dff4; }
+.download-menu-item-v751:is(:hover, :focus-visible):not(:disabled) { color: #244f8c !important; background: #eff5ff !important; }
+.download-menu-item-v751:is(:hover, :focus-visible)::before { transform: translateY(-1px); }
+.download-menu-item-v751:focus-visible { outline: 2px solid #b4cdf3; outline-offset: -2px; }
+@keyframes download-menu-reveal {
+  from { opacity: 0; transform: translate(-50%, -4px); }
+  to { opacity: 1; transform: translate(-50%, 0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .download-menu-v751 { animation: none; }
+  .download-menu-item-v751::before { transition: none; }
+  .download-menu-item-v751:is(:hover, :focus-visible)::before { transform: none; }
+}
 
 /* 发表时间·年份选择（2026-10-11 定稿）：单年份下拉（AppSelect），选填 */
 .year-picker-v754 { width: 100%; }
@@ -2455,12 +2523,12 @@ body.figma-ui-v717 .code-box {
 
 /* 会议批注与 Word 参考：外层框、目录、Tab 与结果操作的最终样式。 */
 body.figma-ui-v717 .platform-frame-v640 .content-wrap {
-  padding: 12px !important;
+  padding: 16px !important;
 }
 body.figma-ui-v717 .page-shell {
-  height: calc(100vh - 24px) !important;
-  height: calc(100dvh - 24px) !important;
-  padding: 12px !important;
+  height: calc(100vh - 32px) !important;
+  height: calc(100dvh - 32px) !important;
+  padding: 16px !important;
   background: rgba(255, 255, 255, .02) !important;
   border: 1px solid #fff !important;
   border-radius: 16px !important;
@@ -2470,11 +2538,13 @@ body.figma-ui-v717 .page-shell::before {
   display: none !important;
 }
 body.figma-ui-v717 .main-card {
+  padding: 16px !important;
   height: auto !important;
   flex: 1 1 auto !important;
   background: #f8faff !important;
 }
 .document-page-header {
+  padding-right: 8px;
   display: flex;
   min-width: 0;
   flex: 0 0 auto;
@@ -2601,12 +2671,12 @@ body.figma-ui-v717 .response-card-actions-v645 :is(#downloadResultBtnV732, #view
 }
 @media (max-width: 900px) {
   body.figma-ui-v717 .platform-frame-v640 .content-wrap {
-    padding: 8px !important;
+    padding: 16px !important;
   }
   body.figma-ui-v717 .page-shell {
-    height: calc(100vh - 16px) !important;
-    height: calc(100dvh - 16px) !important;
-    padding: 8px !important;
+    height: calc(100vh - 32px) !important;
+    height: calc(100dvh - 32px) !important;
+    padding: 16px !important;
   }
 }
 @media (max-width: 640px) {
@@ -2727,3 +2797,46 @@ body.figma-ui-v717 .citation-request-card .citation-extract-btn:hover {
 .clc-tree-link-v756 a { color: #2563eb; font-size: 13.5px; font-weight: 600; text-decoration: none; }
 .clc-tree-link-v756 a:hover { text-decoration: underline; }
 .clc-tree-link-v756 small { color: #7a889b; font-size: 11px; }/* 资源上传字段"选填"标记（2026-10-15）：非必填资源字段明确标注 */
+
+/* 自动分类工具·领域标签字号（2026-10-18 用户反馈：9px 太小看不清）——
+   app.css 后于 prototype.generated.css 加载，同选择器覆盖三类分类工具 */
+body.v667-zh-classify-active .zh-classify-domain-tag-v667,
+body.v668-en-classify-active .en-classify-domain-tag-v668,
+body.v669-domain-classify-active .domain-classify-domain-tag-v669 {
+  font-size: 12px;
+}
+
+/* 引用工具批量文件·引用句解析独立面板（2026-10-18）：与待处理文件队列分离，
+   队列下方独立区块展示逐文件卡片 */
+.citation-batch-parse-panel-v759 { margin-top: 14px; }
+.citation-batch-parse-panel-v759 .citation-file-cards-v759 { margin-bottom: 10px; }
+/* 文件组标题与卡片间距（2026-10-18 用户定稿）：紧凑纵向节奏——
+   面板标题→文件组标题→首张卡片依次收紧（用户反馈间距大） */
+.citation-batch-parse-panel-v759 .special-panel-head { margin-bottom: 6px; }
+/* 引用句卡片区间距收紧：单文件（.citation-file-cards-v759 直接挂在请求区）与
+   批量文件面板共用（2026-10-18 用户反馈：单文件的标题与卡片间距大） */
+.citation-batch-parse-panel-v759 .citation-file-cards-v759, .special-panel-field .citation-file-cards-v759, .request-card .citation-file-cards-v759 { margin-top: 2px; }
+.citation-batch-parse-panel-v759 .citation-file-cards-v759 .field > label, .request-card .citation-file-cards-v759 .field > label { min-height: 0; margin-bottom: 4px; }
+.citation-batch-parse-panel-v759 .citation-file-cards-v759 .citation-card, .request-card .citation-file-cards-v759 .citation-card { margin-top: 4px; }
+.citation-batch-parse-panel-v759 .citation-file-cards-v759 .citation-card + .citation-card, .request-card .citation-file-cards-v759 .citation-card + .citation-card { margin-top: 12px; }
+
+/* 批量文件·每个文件解析框（2026-10-18）：标题两行（引用句解析 / 文件名），
+   元数据区收紧间距，粘贴+上传两种条目提供方式 */
+/* 同特异性（双类）压过全局 .special-panel-head 的 flex+space-between
+   （2026-10-18 用户实测：单类覆盖被压制，文件名被推到右侧 529px 处）——
+   纵向排列左对齐：引用句解析在上，文件名正下方 */
+.special-panel-head.citation-file-panel-title-v759 { display: flex; flex-direction: column; align-items: flex-start; justify-content: flex-start; gap: 2px; min-height: 0; margin-bottom: 6px; }
+.special-panel-head.citation-file-panel-title-v759 strong { display: block; }
+.special-panel-head.citation-file-panel-title-v759 .citation-file-name-v759 { display: block; color: #5b7395; font-size: 12px; font-weight: 500; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.citation-file-meta-title-v759 { margin-top: 8px; min-height: 0; margin-bottom: 4px; }
+/* 与单文本"被引文献元数据"同款结构（切换+上传区复用全局类），仅收紧行距 */
+.citation-file-meta-input-row-v759 .citation-reference-source-switch { margin-bottom: 8px; }
+.citation-file-meta-upload-v759 input[type=file] { display: none; }
+.citation-file-meta-entry-v759 { margin-top: 4px; padding: 8px 12px; background: #f6f9fd; border: 1px solid #dde7f3; border-radius: 8px; }
+.citation-file-meta-entry-v759 .field { margin-bottom: 4px; }
+
+/* 知识图谱拖拽（2026-10-21）：节点与边标签可拖拽调整，解决标签被遮挡 */
+.relation-network-node-group { cursor: grab; }
+.relation-network-node-group:active { cursor: grabbing; }
+.relation-network-edge-label-group { cursor: grab; }
+.relation-network-edge-label-group:active { cursor: grabbing; }

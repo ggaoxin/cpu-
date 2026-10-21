@@ -183,6 +183,33 @@ def _citation_sub_span(sentence: str, marker_num: int) -> str:
     return _clean(sentence[start:end]) or _clean(sentence)
 
 
+def _is_table_or_formula_line(sent: str) -> bool:
+    """表格体/公式残留行（2026-10-20 用户实测 socialbot.pdf：MinerU 把表4
+    性能对比黏成一行，"VCDN[13]98.6298.95…"整行被当引用句）。
+
+    四信号任一命中即判非引用句：① 黏连小数——小数点后直接跟下一段数字
+    （"98.6298.95"，正文数字必有分隔符）；② 引用标记后紧跟数字 ≥2 次
+    （"[13]98.62"，正文标记后为标点/文字）；③ LaTeX 残留（\\mathrm/\\left[）；
+    ④ 中文表格空占位"一一"与标记共存。
+    """
+    s = re.sub(r"\s+", "", sent)
+    if len(re.findall(r"\d{1,3}\.\d{2,}(?=\d)", s)) >= 2:
+        return True
+    if len(re.findall(r"[\]］]\d", s)) >= 2:
+        return True
+    if re.search(r"\\mathrm|\\left\s*\[|\\right\s*\]|\$\{", sent):
+        return True
+    if re.search(r"一一", s) and re.search(r"[\[［]\s*\d", s):
+        return True
+    # ⑤ 黏连综述表（2026-10-20 用户实测表5：方法/描述/特征/数据四列黏成 1371
+    # 字单"句"、12 个标记组、无小数无 LaTeX——①~④全躲过）：单句标记组 ≥5 且
+    # 长度 ≥250 字判表格块（正文枚举句带 5 标记时通常 ≤150 字）
+    if len(re.findall(r"[\[［]\s*\d+(?:\s*[-–,，]\s*\d+)*\s*[\]］]", sent)) >= 5 and len(sent) >= 250:
+        return True
+    # ⑥ 表头英文黏连（MinerU 去空格拼接列头）："ModelDescription""Key featuresData"
+    return bool(re.search(r"(?:Model|Method|Dataset|Approach|Framework)(?:Description|Features|Data|Used)", s))
+
+
 def _extract_citation_contexts(document_text: str, limit: int = 30) -> list:
     """定位带引用标记([1]/[2,3]/[4-6])的句子,取前句/后句为上下文。
 
@@ -203,6 +230,8 @@ def _extract_citation_contexts(document_text: str, limit: int = 30) -> list:
         markers = _CITE_MARKER_RE.findall(sent)
         if not markers:
             continue
+        if _is_table_or_formula_line(sent):
+            continue  # 表格体/公式残留行不作为引用句（2026-10-20 socialbot 实测）
         nums = []
         for m in markers:
             nums.extend(_marker_nums_of(m))
@@ -1162,6 +1191,22 @@ class ToolIntegrationService:
         if files:
             items: List[InputItem] = []
             metadata = payload.get("document_metadata")
+            # 引用工具批量文件（2026-10-18 用户定稿：与单文件同体验）：前端解析后
+            # 逐文件提取的引用句卡片按文件顺序对位（citation_contexts_by_file 为
+            # 数组的数组，外层下标=文件序）——挂到 item source，_semantic_request
+            # 的 citation 分支按信任卡片路径消费
+            _citation_cards_by_file = (
+                payload.get("citation_contexts_by_file")
+                if contract.tool_id.startswith("citation-") and isinstance(payload.get("citation_contexts_by_file"), list)
+                else None
+            )
+            # 逐文件引用元数据（2026-10-18）：各文件解析框自带的元数据编辑区，
+            # citation_metadata_by_file 数组按文件顺序对位（元素=该文件的条目数组）
+            _citation_meta_by_file = (
+                payload.get("citation_metadata_by_file")
+                if contract.tool_id.startswith("citation-") and isinstance(payload.get("citation_metadata_by_file"), list)
+                else None
+            )
             for index, value in enumerate(files):
                 path = value.get("path")
                 text = path or value.get("text", "")
@@ -1177,6 +1222,18 @@ class ToolIntegrationService:
                     "title": value.get("title"),
                     **item_metadata,
                 }))
+                if _citation_cards_by_file and index < len(_citation_cards_by_file) \
+                        and isinstance(_citation_cards_by_file[index], list) and _citation_cards_by_file[index]:
+                    items[-1].source["citation_contexts"] = _citation_cards_by_file[index]
+                if _citation_meta_by_file and index < len(_citation_meta_by_file) \
+                        and isinstance(_citation_meta_by_file[index], list) and _citation_meta_by_file[index]:
+                    items[-1].source["citation_metadata"] = _citation_meta_by_file[index]
+                # 逐文件参考文献原始条目（2026-10-19 对齐：与元数据同款按文件对位，
+                # 挂 source 供引擎辅助判定与溯源）
+                _refs_by_file = payload.get("reference_entries_by_file")
+                if isinstance(_refs_by_file, list) and index < len(_refs_by_file) \
+                        and isinstance(_refs_by_file[index], str) and _refs_by_file[index].strip():
+                    items[-1].source["reference_entries"] = _refs_by_file[index]
             return items
 
         if payload.get("input_type") == "upstream_records":
@@ -1371,8 +1428,12 @@ class ToolIntegrationService:
             effective_params["_source_pdf_path"] = source_pdf_path
         if contract.tool_id.startswith("citation-"):
             context = group[0].source.get("citation_context")
+            contexts_from_source = group[0].source.get("citation_contexts")
             metadata = group[0].source.get("citation_metadata")
-            if context:
+            if contexts_from_source:
+                # 批量文件：前端逐文件提取的引用句卡片（2026-10-18，信任卡片路径）
+                effective_params["citation_sentence_and_context"] = contexts_from_source
+            elif context:
                 effective_params["citation_sentence_and_context"] = [context]
             elif str(payload.get("input_type") or "") in {"file", "files"} and not effective_params.get("citation_sentence_and_context"):
                 # 文件模式内置 PDF 完整解析链路：上传 PDF（路径透传延迟解析或直传文本）
@@ -2152,16 +2213,16 @@ class ToolIntegrationService:
             task for task in self.repository.list_tasks(workspace, limit=200)
             if task.get("tool_id") == "cluster-label" and task.get("status") == "succeeded"
         ][:limit]
-        # 批量取各任务最新结果与确认状态（替代逐任务 2 次往返 × 29 任务）
+        # 批量取各任务最新结果（替代逐任务 2 次往返 × 29 任务）
         task_ids = [summary["id"] for summary in tasks]
         latest_results, record_ids = self.repository.latest_results_batch(task_ids)
-        confirmations_by_record = self.repository.label_confirmations_batch(
-            list(record_ids.values()))
         for summary in tasks:
             result = (latest_results.get(summary["id"]) or {}).get("result") or {}
-            confirmed_labels: Dict[str, str] = confirmations_by_record.get(
-                record_ids.get(summary["id"], ""), {})
-            threshold = float((result.get("parameters") or {}).get("distinctiveness_threshold") or 0.75)
+            _params = result.get("parameters") or {}
+            # 自动模式（2026-10-20 再定稿）：不优化、无阈值闸门——模型结果即
+            # 终稿，全部簇可入综述文献集；仅用户设定阈值的记录按阈值过滤
+            _auto = str(_params.get("threshold_mode") or "") == "auto"
+            threshold = float(_params.get("distinctiveness_threshold") or 0.75)
             # 2026-09-11 提速：旧版为每个标签任务拉取上游深度聚类任务的巨型
             # result_json（含语义投影向量）拼题名相似度文本——相似度过滤已于
             # 2026-09-06 移除，sim_text 返回前即被 pop，属纯死代码，删除后
@@ -2170,14 +2231,16 @@ class ToolIntegrationService:
                 if not isinstance(item, dict):
                     continue
                 cluster_id = str(item.get("cluster_id") or "")
-                confirmed = confirmed_labels.get(cluster_id)
-                passed = str(item.get("optimization_status") or "") == "passed" or (
+                # 必须达标才能通过（2026-10-20 用户定稿）：差异度 ≥ 阈值是簇进入
+                # 综述文献集的唯一通行证——无人工确认放行通道；自动模式记录
+                # 以模型结果为准，不设闸门
+                passed = _auto or str(item.get("optimization_status") or "") == "passed" or (
                     isinstance(item.get("distinctiveness"), (int, float))
                     and float(item["distinctiveness"]) >= threshold)
-                if not passed and not confirmed:
-                    continue  # 待复核且未人工确认：不入文献集
+                if not passed:
+                    continue  # 未达标：不入文献集
                 docs = item.get("linked_document_ids") or []
-                name = str(confirmed or item.get("recommended_label") or item.get("label") or cluster_id)
+                name = str(item.get("recommended_label") or item.get("label") or cluster_id)
                 options.append({
                     "id": f"{summary['id']}:{item.get('cluster_id')}",
                     "name": name,
@@ -2202,6 +2265,16 @@ class ToolIntegrationService:
                       if isinstance(row, dict) and str(row.get("cluster_id")) == cluster_id), None)
         if not label:
             return []
+        # 必须达标才能通过（2026-10-20 用户定稿）：直连调用同样不允许取未达标
+        # 簇的文献——与文献集列表口径一致，防止绕过下拉直接拼 set_id 放行；
+        # 自动模式记录以模型结果为准，不设闸门
+        _lparams = label_result.get("parameters") or {}
+        if str(_lparams.get("threshold_mode") or "") != "auto":
+            _threshold = float(_lparams.get("distinctiveness_threshold") or 0.75)
+            _d = label.get("distinctiveness")
+            if str(label.get("optimization_status") or "") != "passed" and not (
+                    isinstance(_d, (int, float)) and float(_d) >= _threshold):
+                return []
         wanted = {str(doc) for doc in (label.get("linked_document_ids") or [])}
         if not wanted:
             return []

@@ -1676,14 +1676,19 @@ class SemanticApplicationService(ISemanticService):
         换一套分类规则资源码自动跟随名称走。解析不出返回 ("", "")，由调用方
         跳过硬覆盖（避免拿名称当码 resolve 失败）。"""
         label = str(label or "").strip()
-        if not label or not rules_entries:
+        if not label:
             return "", ""
         first = label.split()[0]
-        # ① 带码形态：首词命中规则树码
-        for e in rules_entries:
+        # ① 带码形态：首词命中规则树码；未上传规则树时（2026-10-19 修复：只传
+        # 训练数据的 README ③ 场景此前恒空 → 永不覆盖），首词形如分类码
+        # （字母+数字）即直接采信标签自带码
+        for e in rules_entries or []:
             if str(e.get("clc_code") or "").strip() == first:
                 rest = label.split(None, 1)[1].strip() if len(label.split(None, 1)) > 1 else ""
                 return str(e.get("clc_code")), rest or str(e.get("clc_name") or "")
+        if not rules_entries and re.match(r"^[A-Z]{1,2}\d", first):
+            rest = label.split(None, 1)[1].strip() if len(label.split(None, 1)) > 1 else ""
+            return first, rest
         # ② 纯类目名：精确匹配
         for e in rules_entries:
             if str(e.get("clc_name") or "").strip() == label:
@@ -2611,6 +2616,51 @@ class SemanticApplicationService(ISemanticService):
                                 "dense_score": round(_s, 4),
                                 "scene": "用户映射表向量索引近邻",
                             }
+            # LLM 直接判类兜底（2026-10-19 用户定稿：无用户映射表时科研分类标签
+            # 完全由大模型给出，不应出现"未映射"）：两段式管线（检索→域过滤→
+            # rerank≥0.45）仍有漏网（如 in-service bridges 检索召回弱/rerank 低
+            # 置信被弃）→ 对最终关键词列表中仍未映射的词，LLM 直接给中图类号，
+            # resolve_code 验证码真实存在才采信（防幻觉），名称/路径来自真实
+            # CLC 条目
+            _unmapped = [c["keyword"] for c in cleaned
+                         if c["keyword"].casefold() not in _user_map_index
+                         and c["keyword"] not in _en_clc_map]
+            if _unmapped:
+                _sys_d = ("你是科技文献分类专家。为每个英文术语判断最贴切的中图法（CLC）"
+                          "分类号。只输出JSON：{\"results\":[{\"term\":\"原术语\","
+                          "\"clc_code\":\"中图分类号\"}]}。分类号必须是真实存在的中图法"
+                          "类号（如 U44 桥涵工程、TP391 计算机的应用）。")
+                _ctx_lines = []
+                for _kw in _unmapped:
+                    _c2 = _en_ctxs.get(_kw, "")
+                    _ctx_lines.append(f"术语：{_kw}\n上下文：{_c2[:200]}")
+                try:
+                    _d_resp = self._glm.chat_json(_sys_d, "\n\n".join(_ctx_lines),
+                                                  timeout=60.0, max_tokens=1200)
+                    _rows_d = (_d_resp.get("data") or {}).get("results") \
+                        if isinstance(_d_resp.get("data"), dict) else _d_resp.get("results")
+                    for _r in (_rows_d or []):
+                        if not isinstance(_r, dict):
+                            continue
+                        _t_k = str(_r.get("term") or "").strip()
+                        _code_d = str(_r.get("clc_code") or "").strip().upper()
+                        if not _t_k or not _code_d or _t_k not in _unmapped:
+                            continue
+                        _e_real = _clc_r.resolve_code(_code_d)
+                        if _e_real is None:
+                            continue
+                        _en_clc_map[_t_k] = {
+                            "system": "CLC",
+                            "code": _e_real.get("clc_code"),
+                            "label": _e_real.get("clc_name"),
+                            "classification_path": _e_real.get("path_names") or [],
+                            "confidence": 0.75,
+                            "mapping_engine": "llm_direct",
+                            "scene": _en_scenes.get(_t_k, ""),
+                        }
+                except Exception:  # noqa: BLE001 - 兜底失败维持原口径
+                    pass
+
             # 无码用户表达 → CLC 分类号锚定（2026-09-20 用户定调"映射列要分类号
             # 不是裸中文"，且不能拿用户表达冒充官方类目名）。两段式：
             # ① 英中混合查询（英文术语+中文表达）召回内置候选 + LLM rerank 精选
@@ -3806,92 +3856,36 @@ class SemanticApplicationService(ISemanticService):
         if fewshot_text:
             user_prompt += "\n\n【人工标注样本（用户上传）】以下是已标注的训练样本（标签为类目名，可能不带分类号），当输入文本与某样本内容相似时，优先采用该样本类目名对应的候选分类号作为 clc_code 输出：\n" + fewshot_text
         if _train_boost:
-            _pref = "\n".join(f"→ 优先考虑：{l}" for l in _train_boost.get("matched_labels") or [])
-            user_prompt += "\n\n【训练数据匹配推荐】以下类目标签来自与输入文本语义相似的标注样本（相似度≥0.55），应作为首选分类：\n" + _pref
+            # 训练匹配 → 规则树候选关联（2026-10-19 用户定稿"训练辅助、去规则中匹配"）：
+            # 标签的码（TP39）或名称在树候选中精确/语义关联到具体候选条目，给 LLM
+            # 的推荐从抽象标签落成"候选 N（码 名称）"——两段独立提示时 LLM 关联
+            # 不起 来（实测选了粗码 TP3 而非树内更贴切的 TP39）
+            _labels = _train_boost.get("matched_labels") or []
+            _pref_lines = []
+            for _lb in _labels:
+                _lb_code = str(_lb).split()[0] if str(_lb).split() else ""
+                _hit_cand = None
+                if custom_candidates:
+                    _hit_cand = next((c for c in custom_candidates
+                                      if str(c.get("clc_code") or "").strip() == _lb_code), None)
+                    if _hit_cand is None:
+                        _lb_name = str(_lb).split(None, 1)[1].strip() if len(str(_lb).split(None, 1)) > 1 else ""
+                        _hit_cand = next((c for c in custom_candidates
+                                          if _lb_name and _lb_name in str(c.get("clc_name") or "")), None)
+                if _hit_cand is not None:
+                    _pref_lines.append(f"→ 输入文本与标注样本高度相似（相似度≥0.55），样本判定为「{_lb}」，该标签在候选体系中对应 [{_hit_cand.get('clc_code')} {_hit_cand.get('clc_name')}] —— 除非文献主题与之明显不符，clc_code 应首选 {_hit_cand.get('clc_code')}")
+                else:
+                    _pref_lines.append(f"→ 优先考虑：{_lb}" + ("（候选体系中无精确对应，请按语义就近选择）" if custom_candidates else ""))
+            user_prompt += "\n\n【训练数据匹配推荐】以下类目来自与输入文本语义相似的标注样本（相似度≥0.55），已对照候选分类体系完成匹配，应作为首选分类：\n" + "\n".join(_pref_lines)
         data = self._glm.chat_json(system_prompt, user_prompt, timeout=120.0, max_tokens=1500)
         data = data.get("data", data) if isinstance(data, dict) else {}
         clc_code = (data.get("clc_code") or "").strip()
         reason = data.get("selection_reason", "")
 
-        # 训练数据权威覆盖（2026-09-15；2026-09-19 标签与分类号解耦）：最高相似度
-        # 样本的标签优先于 LLM 泛判——内置给 TU3（粗），训练标注说这类文本是
-        # TU31（细）→ 用 TU31。标签可带码（"TU31 名称"）也可纯类目名：纯名称在
-        # 用户规则树里解析出码（换一套规则资源码自动跟随名称）；解析不出则跳过
-        # 硬覆盖（few-shot 已引导 LLM，拿名称当码 resolve 必失败）
-        if _train_boost and _train_boost.get("matched_examples"):
-            _top = max(_train_boost["matched_examples"], key=lambda x: x.get("similarity", 0))
-            _top_sim = float(_top.get("similarity") or 0)
-            _top_code, _top_name = self._resolve_training_label(
-                str(_top.get("label") or ""), _rules_entries)
-            if _top_code and _top_sim >= 0.60:  # 硬覆盖线（2026-09-19 校准 0.55 分界同主题≥0.645，0.60 才配权威定码
-                # 仅当训练码是 LLM 码的同系（LLM=TU3, 训练=TU31 → 细化）或不同（覆盖）时采用
-                if not clc_code or clc_code == _top_code or _top_code.startswith(clc_code) or clc_code.startswith(_top_code):
-                    if _top_code != clc_code:
-                        reason = f"[训练数据覆盖 {_top_sim:.2f}→{_top_code}] " + reason
-                    clc_code = _top_code
-                    # 训练标签权威输出：直接用训练标签构建分类对象，不走内置 resolve
-                    # ——内置索引可能没有训练标签的细码（如 TU31），resolve 会退到粗码。
-                    # 路径优先沿用户规则树 parent_code 真实上溯；树内查不到再字母数字推断
-                    _entry = next((e for e in _rules_entries
-                                   if str(e.get("clc_code") or "").strip() == _top_code), None)
-                    if _entry is not None:
-                        _pc, _pn = [_top_code], [str(_entry.get("clc_name") or _top_name)]
-                        _cur, _seen = _entry, {_top_code}
-                        while str(_cur.get("parent_code") or "").strip() and _cur["parent_code"] not in _seen:
-                            _p = next((e for e in _rules_entries
-                                       if str(e.get("clc_code") or "").strip()
-                                       == str(_cur.get("parent_code") or "").strip()), None)
-                            if _p is None:
-                                break
-                            _pc.insert(0, str(_p.get("clc_code") or ""))
-                            _pn.insert(0, str(_p.get("clc_name") or ""))
-                            _seen.add(_p.get("clc_code"))
-                            _cur = _p
-                        clc_obj = {
-                            "clc_code": _top_code,
-                            "clc_name": str(_entry.get("clc_name") or _top_name),
-                            "classification_path": " > ".join(f"{c} {n}" for c, n in zip(_pc, _pn)),
-                            "path_codes": _pc, "path_names": _pn,
-                            "confidence": round(min(0.85 + _top_sim * 0.10, 0.95), 3),
-                        }
-                    else:
-                        # 字母数字推断兜底：TU31 → [TU, TU3, TU31]（字母=一级，+1数字=二级）
-                        import re as _re_t
-                        _m_t = _re_t.match(r'([A-Z]+)(\d*)', _top_code)
-                        _letters = _m_t.group(1) if _m_t else _top_code
-                        _digits = _m_t.group(2) if _m_t else ""
-                        _l1 = _letters
-                        _l2_code = _letters + _digits[:1] if _digits else _letters
-                        _l2_name = ""
-                        if _rules_entries:
-                            _l2_entry = next((e for e in _rules_entries
-                                              if e.get("clc_code") == _l2_code), None)
-                            if _l2_entry:
-                                _l2_name = str(_l2_entry.get("clc_name") or "")
-                        if not _l2_name:
-                            _l2_name = "相关子类"  # 兜底名称（不含码，避免 normalizer 拼接后重复）
-                        clc_obj = {
-                            "clc_code": _top_code, "clc_name": _top_name,
-                            "classification_path": f"{_l1} {domain_name}",
-                            "path_codes": [_l1, _l2_code, _top_code],
-                            "path_names": [domain_name, _l2_name, _top_name],
-                            "confidence": round(min(0.85 + _top_sim * 0.10, 0.95), 3),
-                        }
-                    result.success = True
-                    result.data = {
-                        "document_title": title,
-                        "domain_code": valid_domain.split()[0],
-                        "domain_name": domain_name,
-                        "clc_classification": clc_obj,
-                        "rag_top_k_candidates": [],
-                        "selection_reason": reason,
-                        "alignment_check": {"domain_valid": True,
-                                            "training_data_override": True},
-                        **({"training_data_effect": _train_boost} if _train_boost else {}),
-                    }
-                    result.confidence = clc_obj.get("confidence")
-                    result.raw = json.dumps(result.data, ensure_ascii=False)
-                    return result
+        # 训练数据不再做权威硬覆盖（2026-10-19 用户定稿）：人工标注训练数据
+        # 只是辅助对照——few-shot 样本与匹配推荐已注入提示词（见上方 user_prompt），
+        # 最终分类由 LLM 在候选体系内自主判别，再经下方 resolve_code 对齐真实
+        # 分类体系（用户规则树或内置中图法），名称/路径始终来自权威体系。
 
         # 仅在远端模型成功后加载体积较大的 CLC 检索索引。
         retriever = custom_retriever if custom_retriever is not None else \
@@ -3913,6 +3907,10 @@ class SemanticApplicationService(ISemanticService):
         main_entry = retriever.resolve_code(clc_code)
         if main_entry is None:
             raise RuntimeError("GLM-5.2 返回的领域分类号无法在 CLC 知识库中验证")
+        # 输出体系的权威源（2026-10-19 用户定稿）：有用户规则树 → 名称/路径用
+        # 规则树的（训练标签辅助去规则中匹配，如 TP39=AI赋能工程应用）；无规则
+        # 树 → 内置真实中图法（TP39=计算机的应用）。resolve_code 已按此分流
+        # （custom_retriever=树 / 内置 retriever=真实 CLC）
         clc_obj = self._entry_to_obj(main_entry, candidates) if main_entry else None
         if clc_obj:
             # 置信度计算方法：以"CLC 库验证通过 + 层级细化通过 + 用户指定领域约束 + LLM 推理(selection_reason)"
@@ -5413,6 +5411,7 @@ class SemanticApplicationService(ISemanticService):
                 "context_after": str(row.get("next_context") or row.get("context_after") or ""),
             })
         uncertain = []
+        _from_provided = bool(certain)   # 用户明确提交的引用句卡片（文本模式）
         if not certain:
             certain, uncertain = self._extract_citations(text, rule)
         logger.info("引用句抽取：确定%d 不确定%d", len(certain), len(uncertain))
@@ -5420,8 +5419,14 @@ class SemanticApplicationService(ISemanticService):
         # ② 正则召回的候选(certain+uncertain)一次性批量送 LLM 判定是否正文引用句。
         # 替代原 confirm+filter+is_body 正则兜底：LLM 语义排除参考文献条目/作者署名/
         # 图标题/无标记总结句，不再需要 is_body 正则补丁。
+        # 用户提供的卡片跳过判定（2026-10-18 用户定稿"完整一整句为一条引用句"）：
+        # 前端已按整句口径解析，输入侧条数必须与输出侧引用句总数一致——LLM 判定
+        # 波动会随机丢卡（实测同输入 9 卡两次输出 2/9 条），信任调用方提交
         candidates = list(certain) + list(uncertain)
-        if candidates:
+        if _from_provided:
+            # 用户卡片直接全量放行（下方 ②b 确定性参考文献过滤仍兜底著录格式）
+            citations = candidates
+        elif candidates:
             citations = self._llm_judge_citations(candidates)
             # uncertain 经 LLM 确认后，用引用模式从句中补 citation_marker（原 uncertain marker 为空）
             for _c in citations:
@@ -7265,10 +7270,21 @@ class SemanticApplicationService(ISemanticService):
         #    → 类型体系整体注入提示词（答案空间替换，见下方白名单同步）；domain_labeled
         #    _training_data=领域标注训练数据 → 同①机制 few-shot（此前均为死槽）
         _res = (request.params or {}).get("resolved_resources") or {}
-        _fewshot = self._load_ner_fewshot(
-            _res.get("multi_domain_scientific_corpus") or _res.get("general_domain_annotated_corpus")
-            or _res.get("domain_labeled_training_data"))
-        _std_index = self._load_ner_standard_index(_res.get("manually_labeled_data"))
+        # 语料槽结构分流（2026-10-19 用户定稿：多领域科研语料可同时容纳
+        # few-shot 样本与标准词表映射）：text+entities 行 → few-shot；
+        # canonical+variants 行 → 并入标准词索引（与"人工标注数据"槽的词表
+        # 合并，两处来源都可触发确定性查表归一）
+        # 槽位职责（2026-10-20 用户定稿）：人工标注数据只影响实体识别
+        # （few-shot：边界/类型/召回），不进标准词表；多领域科研语料才可
+        # 替换/增强标准词表（canonical+variants 行进查表索引）兼 few-shot
+        # 示例；内置标准词 = 大模型拟词
+        _corpus_desc = (_res.get("multi_domain_scientific_corpus")
+                        or _res.get("general_domain_annotated_corpus")
+                        or _res.get("domain_labeled_training_data"))
+        _labeled_desc = _res.get("manually_labeled_data")
+        _fewshot = "\n\n".join(filter(None, [
+            self._load_ner_fewshot(_corpus_desc), self._load_ner_fewshot(_labeled_desc)]))
+        _std_index = self._load_ner_standard_index(_corpus_desc)
         _ontology = (self._load_custom_ontology(_res.get("ontology_classification_system"))
                      if code == 'ner_domain' else {})
         # 领域引导（2026-09-16 用户定调：领域是请求参数，本体只需给 types）：
@@ -7282,8 +7298,14 @@ class SemanticApplicationService(ISemanticService):
         # 内置领域类型体系回落（2026-09-16 用户定调：用户传本体→用户体系；
         # 未传本体+选了领域→该领域内置专属体系；都没有→默认 13 类自动判定）
         _builtin_types: list = []
+        _domain_unconfigured = False
         if code == 'ner_domain' and not _ontology.get("types") and _domain_label:
             _builtin_types = self._builtin_domain_type_system(_domain_label)
+            if not _builtin_types:
+                # 选了领域但无专属体系（2026-10-20 修复：此前回落默认13类——
+                # 含 TREATMENT 等医学类型，建筑领域实测漏出医学实体；改为空
+                # 答案空间，与"错域本体=不产出实体"同口径）
+                _domain_unconfigured = True
         if _ontology.get("types") or _builtin_types:
             _lines = []
             for _t in (_ontology["types"] if _ontology.get("types") else _builtin_types):
@@ -7303,6 +7325,22 @@ class SemanticApplicationService(ISemanticService):
             system_prompt += f"\n\n本次识别面向【{_domain_label}】领域，实体领域标签统一标注为该领域。"
         if _fewshot:
             system_prompt += "\n\n【领域示例（用户上传语料，few-shot 校准实体边界与类型风格）】\n" + _fewshot
+            # 训练示例的自定义类型在类型体系里声明为合法（2026-10-20：few-shot 教
+            # ADMINISTRATION 但类型体系只列内置医学五类时，LLM 会跟随类型体系而
+            # 忽略示例——显式声明示例类型合法，口径跟随用户标注）
+            _train_type_names = set()
+            for _r in self._read_uploaded_resource_json(_res.get("domain_labeled_training_data")):
+                if not isinstance(_r, dict):
+                    continue
+                for _e in (_r.get("entities") or []):
+                    if isinstance(_e, dict) and _e.get("type"):
+                        _t = str(_e["type"]).strip().upper()
+                        if _t:
+                            _train_type_names.add(_t)
+            if _train_type_names:
+                system_prompt += (
+                    "\n示例中出现的类型代码（" + "、".join(sorted(_train_type_names))
+                    + "）同样是合法答案，用户示例的类型判定优先于内置类型体系。")
         if code in ('ner_research', 'ner_domain'):
             system_prompt += (
                 "\n\n【标准词输出（与识别同轮完成）】对识别出的每个实体同时给出：\n"
@@ -7347,7 +7385,7 @@ class SemanticApplicationService(ISemanticService):
                 _workers = min(4, len(_chunks)) if _chunk_ok else min(2, len(_chunks))
                 _prompts = [self._render_user_prompt({"text": c, "meta": request.meta}, request.params)
                             for c, _ in _chunks]
-                _batch = self._glm_chat_batch(system_prompt, _prompts, timeout=180.0,
+                _batch = self._glm_chat_batch(system_prompt, _prompts, temperature=0.0, timeout=180.0,
                                               max_tokens=3000, max_workers=_workers)
                 out = []
                 _seen_chunk = set()
@@ -7373,7 +7411,8 @@ class SemanticApplicationService(ISemanticService):
                 data = {"data": out}  # 下游 evidence/raw 组装沿用 data 变量
             else:
                 user_prompt = self._render_user_prompt(user_payload, request.params)
-                data = self._glm.chat_json(system_prompt, user_prompt, timeout=120.0, max_tokens=3000)
+                data = self._glm.chat_json(system_prompt, user_prompt,
+                                           temperature=0.0, timeout=120.0, max_tokens=3000)
                 out = data.get("data", data) if isinstance(data, dict) else data
         finally:
             with self.__class__._NER_INFLIGHT_LOCK:
@@ -7502,9 +7541,14 @@ class SemanticApplicationService(ISemanticService):
             # 2026-09-12 修复：用户上传 ontology_classification_system 时白名单扩展为
             # 内置∪本体声明类型——此前硬编码白名单把自定义类型（BRIDGE_COMPONENT等）
             # 整类丢弃，"换本体=换类型体系"实际失效
-            _domain_types = {'DRUG', 'DISEASE', 'TREATMENT', 'COMPOUND', 'REACTION',
-                             'MATERIAL', 'THEORY', 'PHENOMENON', 'LAW', 'SYMPTOM',
-                             'EQUIPMENT', 'TECHNIQUE', 'OTHER'}
+            if _domain_unconfigured:
+                # 选了未配置领域 → 空白名单：任何实体类型都不合法 → 0 实体
+                # （体系说一不二；自动识别/已配置领域不受影响）
+                _domain_types = set()
+            else:
+                _domain_types = {'DRUG', 'DISEASE', 'TREATMENT', 'COMPOUND', 'REACTION',
+                                 'MATERIAL', 'THEORY', 'PHENOMENON', 'LAW', 'SYMPTOM',
+                                 'EQUIPMENT', 'TECHNIQUE', 'OTHER'}
             _onto_extra = self._custom_ontology_types(_res.get("ontology_classification_system"))
             if _onto_extra:
                 # 用户本体 = 答案空间替换（2026-09-16 用户定调）：类型体系整体换成
@@ -7522,6 +7566,17 @@ class SemanticApplicationService(ISemanticService):
                 # 类型集为合法答案（如 计算机→ALGORITHM/MODEL/DATASET…）
                 _domain_types = {str(t.get("code") or "").strip().upper()
                                  for t in _builtin_types if t.get("code")}
+                # 训练数据示例类型软扩展（2026-10-20 修复：选了领域+传训练数据
+                # 时此前被 elif 短路——训练教的 ADMINISTRATION 等自定义类型不在
+                # 内置医学白名单，被整类过滤；few-shot 教的类型并进合法答案）
+                for _r in self._read_uploaded_resource_json(_res.get("domain_labeled_training_data")):
+                    if not isinstance(_r, dict):
+                        continue
+                    for _e in (_r.get("entities") or []):
+                        if isinstance(_e, dict) and _e.get("type"):
+                            _t = str(_e["type"]).strip().upper()
+                            if _t:
+                                _domain_types.add(_t)
             else:
                 # 只传训练数据未传本体（2026-09-16 修复）：训练示例教 LLM 输出的
                 # 自定义类型 code（如 DRUG_CLASS）不在内置 13 类白名单——曾整批被
@@ -7549,6 +7604,26 @@ class SemanticApplicationService(ISemanticService):
                    if not (isinstance(e, dict)
                            and e.get('type') == 'PHENOMENON'
                            and _not_phenomenon.search(str(e.get('text') or '').strip()))]
+            # ④ 训练标注确定性类型覆盖（2026-10-20 用户定稿）：实体文本与训练
+            # 数据标注的实体**完全一致**时，类型以训练标注为准（查表覆盖，非
+            # few-shot 猜测——示例教"胃肠道出血→ADMINISTRATION"，LLM 仍按语义
+            # 判 ADVERSE_REACTION；完全一致就不该不匹配）
+            _train_type_map = {}
+            for _r in self._read_uploaded_resource_json(_res.get("domain_labeled_training_data")):
+                if not isinstance(_r, dict):
+                    continue
+                for _e in (_r.get("entities") or []):
+                    if isinstance(_e, dict) and _e.get("type"):
+                        _k = str(_e.get("text") or "").strip().casefold()
+                        _v = str(_e["type"]).strip().upper()
+                        if _k and _v:
+                            _train_type_map.setdefault(_k, _v)
+            if _train_type_map:
+                for e in out:
+                    if isinstance(e, dict):
+                        _hit = _train_type_map.get(str(e.get("text") or "").strip().casefold())
+                        if _hit and str(e.get("type") or "").strip().upper() != _hit:
+                            e["type"] = _hit
             # ③ 变体归一（2026-09-11 用户需求：化学学名↔通用名）：分子对接句的
             # "3-（1-甲基吡咯烷-2-基）吡啶"（尼古丁 IUPAC 学名）应归并为通用名
             # 尼古丁并保留学名进 variants——与通用 NER 共用 lexicon_variants.json

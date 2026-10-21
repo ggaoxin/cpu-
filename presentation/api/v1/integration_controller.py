@@ -1259,11 +1259,60 @@ async def _extract_abstract_fast(
     return out
 
 
+def _repair_glued_english(md: str, pdf_path: str) -> str:
+    """MinerU 断词粘连修复（2026-10-19 用户实测：结构化综述关键句段
+    "areoftenabletoemploy…" 单词贴块；综述/聚类/NER 等全链路读的是 mineru 文本）。
+
+    根因：mineru 合并 PDF 断行时丢词间空格，产出 "are often able to"→
+    "areoftenableto" 的全小写粘连串——无词典不可靠拆分。确定性修复：PyMuPDF
+    原始提取（实测无粘连）按去空白索引对位——粘连串在 PyMuPDF 原文中找到同一
+    字母序列后，取原文的带空格版本替换。找不到则保持原样（不猜测）。
+    """
+    import re as _re
+    _GLUE = _re.compile(r"[a-z]{18,}")
+    glue_runs = _GLUE.findall(md)
+    if not glue_runs:
+        return md
+    try:
+        import fitz as _fitz
+        doc = _fitz.open(pdf_path)
+        raw = "".join(page.get_text() for page in doc)
+        doc.close()
+    except Exception:  # noqa: BLE001 - PyMuPDF 读取失败则不修
+        return md
+    if not raw.strip():
+        return md
+    stripped = _re.sub(r"\s+", "", raw)
+    # 去空白索引 → 原文索引映射
+    index_map: List[int] = []
+    for _i, _ch in enumerate(raw):
+        if not _ch.isspace():
+            index_map.append(_i)
+    def _spaced(needle: str) -> Optional[str]:
+        flat = _re.sub(r"\s+", "", needle)
+        pos = stripped.find(flat)
+        if pos < 0:
+            return None
+        # 扩一位验证边界（避免子串误配）：取原文区间并折叠空白对比
+        s_orig, e_orig = index_map[pos], index_map[pos + len(flat) - 1] + 1
+        candidate = raw[s_orig:e_orig]
+        if _re.sub(r"\s+", "", candidate) != flat:
+            return None
+        return candidate
+    repaired = md
+    for run in set(glue_runs):
+        fixed = _spaced(run)
+        if fixed and fixed != run and " " in fixed:
+            repaired = repaired.replace(run, fixed)
+    return repaired
+
+
 def _mineru_parse_one(content: bytes, filename: str, end_page: Optional[int]) -> Optional[Dict[str, str]]:
     """MinerU 单文件解析（2026-09-09 主路径，用户拍板：解析已与响应解离，用结构化
     markdown 换取全链路文本质量；CPU 后端实测英文 13~28s/20页、限 8 页约减半）。
 
-    断词/双栏交错/噪声块/标题误抓等 PyMuPDF 固有问题在 md 输出中不存在。
+    断词/双栏交错/噪声块/标题误抓等 PyMuPDF 固有问题在 md 输出中不存在
+    （例外：断行合并的词间粘连由 _repair_glued_english 对位修复）。
     失败/超时/服务不可用返回 None，由调用方走 PyMuPDF 栈兜底（不删代码）。
     """
     import tempfile
@@ -1281,14 +1330,24 @@ def _mineru_parse_one(content: bytes, filename: str, end_page: Optional[int]) ->
         md = _clean_md_text(str(result.get("md_content") or ""))
         if len(md.strip()) < 200 or md.strip().lower() == "nan":
             return None
+        md = _repair_glued_english(md, tmp_path)
         title = ""
         for line in md.splitlines():
             s = line.strip()
             if s.startswith("# ") and len(s) > 4:
                 title = s[2:].strip()[:200]
                 break
+        # PyMuPDF 原文头部（2026-10-20：mineru 偶发丢题名块——25.pdf 的 md
+        # 从作者行开始；题名审核需原文对照源）
+        _raw_head = ""
+        try:
+            import fitz as _fitz
+            with _fitz.open(tmp_path) as _fd:
+                _raw_head = "".join(pg.get_text() for pg in _fd[:1])[:1500]
+        except Exception:  # noqa: BLE001
+            _raw_head = ""
         return {"file_name": filename, "media_type": "application/pdf",
-                "text": md, "title": title}
+                "text": md, "title": title, "raw_head": _raw_head}
     except Exception:  # noqa: BLE001  mineru 任何异常 → 兜底路径
         return None
     finally:
@@ -1480,8 +1539,21 @@ async def parse_files(
                 elif effective_tool in CITATION_TOOLS:
                     parsed_pairs.extend(await _extract_citation_pdf(rebuilt, max_size_mb=_limit_mb))
                 else:
-                    parsed_pairs.extend(await extract_uploads(
-                        rebuilt, max_size_mb=_limit_mb, light=settings.should_use_light(effective_tool)))
+                    _fb_pairs = await extract_uploads(
+                        rebuilt, max_size_mb=_limit_mb, light=settings.should_use_light(effective_tool))
+                    # 兜底路径带原文头部（2026-10-20：mineru 失败的 PDF 走
+                    # PyMuPDF 版面感知读取，题名块可能被重排到后文——raw_head
+                    # 供题名 LLM 审核对照，同 mineru 主路径口径）
+                    _fb_bytes = {f[0]: f[1] for f in _pdf_failed}
+                    for _p in _fb_pairs:
+                        try:
+                            import fitz as _fitz
+                            with _fitz.open(stream=_fb_bytes.get(str(_p.get("file_name") or ""), b""),
+                                             filetype="pdf") as _fd:
+                                _p["raw_head"] = "".join(pg.get_text() for pg in _fd[:1])[:1500]
+                        except Exception:  # noqa: BLE001
+                            _p["raw_head"] = ""
+                    parsed_pairs.extend(_fb_pairs)
             if _other:
                 rebuilt2 = [await _rebuild(f[0], f[1], f[3]) for f in _other]
                 _pairs = await extract_uploads(
@@ -1514,15 +1586,102 @@ async def parse_files(
         _title = ""
         try:
             _head = (text or "")[:500]
-            for _line in _head.split("\n"):
-                _s = _line.strip()
-                if len(_s) >= 8 and not _s.startswith(("#", "摘要", "Abstract", "关键词", "Keywords", "http", "DOI", "收稿", "作者")):
+            # 先收集非空行：页眉判定需要前瞻（下一行是刊号/年卷期 → 当前行
+            # 是期刊名行，2026-10-19：纯英文期刊名 "Chinese Journal of
+            # Bioinformatics" 无中文结尾特征，单行规则拦不住）
+            _lines = [l.strip() for l in _head.split("\n") if l.strip()]
+            for _li, _s in enumerate(_lines):
+                _next = _lines[_li + 1] if _li + 1 < len(_lines) else ""
+                # 期刊页眉过滤（2026-10-19 用户实测 socialbot.pdf：页眉三行
+                # "期刊中英名/年卷期/页码" 排在真标题前被误抓）——年卷期行
+                # （2026，62（2））、纯页码行（232）、中英无缝粘连的期刊名行
+                # （Computer...Applications计算机工程与应用）都跳过
+                if _re_title_pageno.fullmatch(_s):
+                    continue
+                if _next and (_re_title_pageno.fullmatch(_next) or _next.startswith(("ISSN", "CN ", "《"))):
+                    continue
+                # 网络首发版式（2026-10-19）："题目： 真标题" 行直接剥前缀采用；
+                # 刊号（ISSN/CN）与《期刊名》标识行跳过
+                _m_titled = re.match(r"^题\s*目[：:]\s*(.+)$", _s)
+                if _m_titled and _m_titled.group(1).strip():
+                    _title = _m_titled.group(1).strip()[:200]
+                    break
+                if _s.startswith(("ISSN", "CN ", "《")) or _re_title_issn.match(_s):
+                    continue
+                # 表单标签按去空格归一判定（2026-10-20：封面字段"学   号 104754221920"
+                # 带空白仍命中——矿工解析保留字距；去空白后比对标签前缀 + 尾随数字串
+                _s_nospace = re.sub(r"[\s　]+", "", _s)
+                _is_form_field = (
+                    _s_nospace.startswith(("单位代码", "学号", "分类号", "密级", "UDC", "论文编号", "工程编号", "培养单位", "导师", "答辩日期", "入学年份"))
+                    or re.fullmatch(r"(单位代码|学号|分类号|密级|编号)\d+", _s_nospace)
+                    or re.fullmatch(r"[A-Z]{1,6}\d{1,6}", _s_nospace))  # 分类号 TP319 裸码
+                if len(_s) >= 8 and not _s.startswith(("#", "摘要", "Abstract", "关键词", "Keywords", "http", "DOI", "收稿", "作者", "Preprint", "arXiv", "ARXIV", "单位代码", "学号", "分类号", "密级", "UDC", "论文编号", "工程编号")) \
+                        and not _is_form_field and not _re_title_journal.search(_s):
                     _title = _s[:200]
+                    # 断行标题拼接（2026-10-19：19.pdf 标题跨两行只取到前半
+                    # "…BLACK-"）：行尾连字符直接续接（BLACK-BOX 复合词），下一行
+                    # 全大写短行（≤60、非邮箱/机构行）以空格拼接，只拼一行
+                    _nx = _lines[_li + 1] if _li + 1 < len(_lines) else ""
+                    # 中文续行（2026-10-20：学位论文封面标题跨行"…社交媒体机器人/
+                    # 检测框架"——纯汉字短行直接无空格拼接；含字母数字冒号的行不拼
+                    _nx_cjk = bool(re.fullmatch(r"[\u4e00-\u9fff]{2,15}", _nx))
+                    # 英文小写续行（2026-10-20：题名换行接介词/冠词"in Large…"）
+                    _nx_lower_cont = bool(re.match(r"[a-z]", _nx)) and not _nx.endswith((".", "。"))
+                    if _nx and "@" not in _nx and len(_nx) <= 60 and not _re_title_pageno.fullmatch(_nx) \
+                            and (_title.endswith("-") or (_nx[:1].isupper() and _nx == _nx.upper() and len(_nx) >= 4) or _nx_lower_cont):
+                        _title = (_title.rstrip() + (" " if not _title.endswith("-") else "") + _nx.strip())[:200]
+                    elif _nx_cjk and not _is_form_field and not _title.endswith(("。", "？", "！", "：", ":")):
+                        _title = (_title.rstrip() + _nx.strip())[:200]
                     break
         except Exception:
             _title = ""
-        results.append({"parse_id": parse_id, "file_name": item.get("file_name"), "char_count": len(text), "parsed_title": _title})
+        # 发表年份自动抽取（2026-10-19 深度聚类元数据自动化）：取正文前 2000
+        # 字符内首个合理的 19xx/20xx（期刊页眉的年卷期通常即发表年）
+        _year = ""
+        try:
+            _ym = re.search(r"(?<!\d)(?:19|20)\d{2}(?!\d)", text[:6000])
+            if _ym and int(_ym.group()) <= __import__("datetime").datetime.now().year + 1:
+                _year = _ym.group()
+        except Exception:
+            _year = ""
+        # LLM 题名审核（2026-10-20 用户定稿：正则只覆盖已知版式，异形封面
+        # 仍会抓错）——LLM 从文档开头原样摘录题名，摘录去空白后必须能在原文
+        # 头部找到（防编造）才采纳；失败/无效回退确定性规则结果，不阻塞解析
+        try:
+            # 审核源补充 PyMuPDF 原文头部（2026-10-20 修复：mineru 偶发丢弃
+            # 题名块——25.pdf 的 md 从作者行开始，题名只在 PDF 原文里；LLM 只读
+            # md 时从摘要抠了个截断片段）
+            _pmu_head = str(item.get("raw_head") or "")
+            _svc = get_semantic_service()
+            _t_resp = _svc._glm.chat_json(
+                "你是文献题名提取专家。从给定文档开头文本中找出论文/报告的真实题名，"
+                "必须从原文原样摘录（含换行断开的完整题名要拼全），禁止编造或改写。"
+                '只输出JSON：{"title":"题名"}',
+                (text[:1500] + "\n" + _pmu_head)[:3000], timeout=30.0, max_tokens=200)
+            _llm_title = str((_t_resp.get("data") or _t_resp).get("title") or "").strip()
+            _head_flat = re.sub(r"\s+", "", text[:4000] + _pmu_head)
+            if _llm_title and 4 <= len(_llm_title) <= 200 \
+                    and re.sub(r"\s+", "", _llm_title) in _head_flat:
+                _llm_flat = re.sub(r"\s+", "", _llm_title)
+                _det_flat = re.sub(r"\s+", "", _title)
+                # LLM 摘录更完整才替换（LLM 给出的是正则结果的截断子串时保留
+                # 正则结果——25.pdf 实测 LLM 只回"Prefill-Time Intervention"）
+                if _llm_title != _title and not (_llm_flat in _det_flat and len(_llm_flat) < len(_det_flat)):
+                    _title = _llm_title
+        except Exception:  # noqa: BLE001 - 审核失败保持正则结果
+            pass
+        results.append({"parse_id": parse_id, "file_name": item.get("file_name"), "char_count": len(text), "parsed_title": _title, "parsed_year": _year,
+                        # 引用工具带解析文本（2026-10-18 用户定稿：文件解析后前端
+                        # 自动提取引用句卡片，提交走信任卡片路径——输入侧卡片数=
+                        # 输出侧引用句数在文件模式同样成立）
+                        **({"text": text} if effective_tool in CITATION_TOOLS else {})})
     return {"code": 0, "message": "解析完成", "data": {"tool_id": effective_tool, "results": results}}
+
+
+# 标题提取的页眉过滤（2026-10-19）：年卷期行 / 纯页码行 / 中英无缝粘连期刊名行
+_re_title_pageno = __import__("re").compile(r"\d{4}\s*[，,（(].*|\d{1,5}")
+_re_title_journal = __import__("re").compile(r"^[A-Za-z][A-Za-z\s,.&:\-]+[一-鿿]{2,}$")
+_re_title_issn = __import__("re").compile(r"^ISSN\b|^CN\s*\d")
 
 
 def _file_endpoint(tool_id: str, multiple: bool):

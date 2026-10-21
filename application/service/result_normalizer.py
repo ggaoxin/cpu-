@@ -353,6 +353,13 @@ def normalize_result(tool_id: str, raw: Any, payload: Dict[str, Any]) -> Dict[st
                 "dependency_path": dep_path,
                 "confidence": _confidence(value),
             })
+        # GLM 偶发漏掉单条三元组的 confidence（2026-10-19 全库扫描实测空列）：
+        # 兜底为同批有值三元组的均值（全空时 0.85）——与 NER 实体同口径
+        _tp = [t.get("confidence") for t in triples if isinstance(t.get("confidence"), (int, float))]
+        _tavg = round(sum(_tp) / len(_tp), 3) if _tp else 0.85
+        for t in triples:
+            if t.get("confidence") is None:
+                t["confidence"] = _tavg
         dependency_parse = _list(data.get("dependency_parse") or data.get("dependencies"))
         # dependency_paths 兜底：从每条 triple 的 dependency_path 聚合
         dependency_paths = _list(data.get("dependency_paths"))
@@ -1017,6 +1024,11 @@ def _domain_classification(raw: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
             "role": "main",
             "level_1": l1, "level_2": l2, "level_3": l3,
             "classification_path": cpath,
+            # 主表字段（2026-10-19 修复：classifications 复用 multilevel，弹窗
+            # 主表读 clc_code/category_name，此前两键缺失 → 主表分类号/名称全空，
+            # 用户误以为训练标签未生效）
+            "clc_code": clc.get("clc_code") or (pc[-1] if pc else ""),
+            "category_name": pn[-1] if pn else l3,
             "confidence": clc.get("confidence", 0.0),
         })
 
@@ -1496,7 +1508,11 @@ def _keywords(raw: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
         cjk_count = sum(1 for ch in sample if "一" <= ch <= "鿿")
         is_english = bool(sample.strip()) and cjk_count * 2 < len(sample.strip())
     document = data.get("document") if isinstance(data.get("document"), dict) else {}
-    document.setdefault("title", payload.get("document_title") or payload.get("title") or "")
+    # 题名 = 用户提供的题目优先（2026-10-18 修复）：引擎自提取标题是内容分析副产
+    # 物（纯摘要输入会把首句当标题），此前 setdefault 挡不住引擎错值覆盖用户题目
+    # → 响应 document_title 变成摘要文本、下载题名列空/错
+    _user_title = str(payload.get("document_title") or payload.get("title") or "").strip()
+    document["title"] = _user_title or str(document.get("title") or "")
     document.setdefault("language", "en" if is_english else "zh")
     statistics = data.get("statistics") if isinstance(data.get("statistics"), dict) else {}
     statistics.setdefault("keyword_count", len(items))
@@ -1507,6 +1523,8 @@ def _keywords(raw: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
     result = {
         **data,
         "document": document,
+        # 顶层 document_title 同口径：用户题目优先，引擎自提取值仅兜底
+        "document_title": _user_title or str(data.get("document_title") or ""),
         "input_type": payload.get("input_type"),
         "keywords": items,
         "keywords_or_topic_phrases": items,
@@ -1528,13 +1546,13 @@ def _research_questions(raw: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
         #         research_object/constraints/confidence
         # phrase_start/end(短语定位)、parent_index/sentence_index(中间关联值)、
         # 句子级冗余的 question_type/research_object/role/constraints 等弹窗不读取，
-        # 不进公开响应。source_sections（章节溯源）保留（2026-09-20：文本格式要求
-        # JSON结构/章节结构时算出的精确章节路径，此前被剥离导致该参数用户不可见）
+        # 不进公开响应。source_sections 同样剥离（2026-10-18 用户定稿：弹窗无来源
+        # 字段，且章节判定无证据支撑——纯文本输入标"摘要"属臆测，删）
         sentences = _list(data.get("research_question_sentences"))
         phrases = _list(data.get("research_question_phrases"))
         structured = _list(data.get("structured_research_questions"))
         _sent_keep = ("sentence_id", "id", "sentence", "text", "expression_type", "type",
-                      "confidence", "source_sections")
+                      "confidence")
         _phrase_keep = ("phrase_id", "id", "sentence_id", "phrase", "text",
                         "normalized_question", "question", "confidence")
         for _s in sentences:
@@ -1579,9 +1597,6 @@ def _research_questions(raw: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
             "id": sentence_id,
             "expression_type": expression_type,
             "confidence": _confidence(item),
-            # 章节溯源（2026-09-20 放开：文本格式要求 JSON结构/章节结构时引擎算出的
-            # 精确章节路径，此前构造响应行时丢弃，参数的作用用户不可见）
-            "source_sections": _list(item.get("source_sections")),
         })
         # 规范化问题：优先 normalized_question，回退 implication/phrase/sentence
         norm_q = item.get("normalized_question") or item.get("implication") or phrase or sentence
@@ -1712,6 +1727,13 @@ def _entities(raw: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
         # GLM output_schema 会带 mapping 字段（LLM 生成的知识库 ID 猜测），
         # 弹窗知识库 ID 列读 standard_kb_id，mapping 不展示不输出
         items[-1].pop("mapping", None)
+    # GLM 偶发漏掉单条实体的 confidence（2026-10-19 用户实测空列）：
+    # 兜底为同批有值实体的均值（全空时 0.9）——与语步"取不到回退整体"同口径
+    _present = [it.get("confidence") for it in items if isinstance(it.get("confidence"), (int, float))]
+    _avg = round(sum(_present) / len(_present), 3) if _present else 0.9
+    for it in items:
+        if it.get("confidence") is None:
+            it["confidence"] = _avg
     # ---- 实体去重（原子性优先）----
     # NER 最佳实践：输出原子概念单元，不输出复合短语。三层去重：
     # ① 位置嵌套（跨类型）：A 的 [start,end] 完全在 B 内 → 删 A（内嵌/不完整）

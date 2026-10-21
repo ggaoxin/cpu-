@@ -99,7 +99,7 @@ export const requirementContracts: Record<string, RequirementContract> = {
     inputs: [
             ['document_title', 'string | string[]', 'required', '文献题目,必填(文本输入时);用于响应结果标识与可视化弹窗的文献显示,文件输入时由文件名兜底'],
             ['domain_scientific_literature_data', 'string | string[] | file | file[]', 'required', '专业领域科技文献文本'],
-      ['professional_domain', 'string', 'required', '目标专业领域编码,取值 "01"–"32"(如 "14"=材料科学与材料工程);在该领域语境下执行中图法三级分类'],
+      ['professional_domain', 'string', 'optional', '选填;目标专业领域编码,取值 "01"–"32"。不传由系统按文本自动判定领域(默认行为,前端不提供选择)'],
       ...resourceDescriptorRows('domain_classification_rules',
         '领域分类规则引用。定义 32 领域清单、领域与中图类号段映射、三级分类粒度要求;用户上传自定义版本可覆盖判定口径',
         '自定义规则文件(补充分类原则/强制指令,注入提示词)'),
@@ -310,7 +310,7 @@ export const requirementContracts: Record<string, RequirementContract> = {
       ['cluster_phrase_sets', 'object[]', 'conditional', '直接提供深度聚类输出的类簇短语集合(API 调用路径;与 cluster_task_id 二选一)'],
       ['label_length_limit', 'integer', 'optional', '标签长度限制(默认 12)'],
       ['language_type', 'string', 'optional', '标签语言。枚举:"auto"(默认)、"zh"、"en"'],
-      ['distinctiveness_threshold', 'number', 'optional', '差异度阈值,范围 0-1(默认 0.75)。低于该阈值的候选标签被过滤;值越高候选越少越保守'],
+      ['distinctiveness_threshold', 'number', 'optional', '差异度阈值,范围 0-1。默认"自动"(不传该参数):不做差异化优化,以模型生成的标签为准;显式设定时为强制闸门——低于该阈值的标签将被强制优化到达标(差异度=标签间语义差异度,BGE-M3 相似度定标)'],
     ],
     outputs: [
       ['cluster_labels', 'object[]', '类簇标签集合'],

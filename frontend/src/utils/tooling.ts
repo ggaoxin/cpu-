@@ -102,7 +102,16 @@ function requirementExampleValue(name: string, type: string, mode: InputMode, to
     }
     return title
   }
+  // domain-classify 领域已改后端自动判定（2026-10-20 语义重构定稿）：调用示例
+  // 不再示范提交 professional_domain（与在线测试实发一致）；domain-ner 等仍保留。
+  // 注意判别键用 requirementKey——documentType 是分类类共享的 "classification"
+  if (name === 'professional_domain' && String(tool.requirementKey || tool.documentType || '') === 'domain-classify') return undefined
   if (name === 'professional_domain') return String(tool.payload?.professional_domain || '生物医学信息学')
+  // domain-classify 单文本示例文本（2026-10-20 修复：采集响应 abstract 为空导致
+  // 调用示例主字段空串）——与批量 DOC1 及响应示例回显同源
+  if (name === 'domain_scientific_literature_data' && String(tool.requirementKey || '') === 'domain-classify' && mode === 'text') {
+    return '研究从GEO数据库获取糖尿病肾病转录组数据，利用WGCNA构建共表达网络，整合113种机器学习算法筛选特征基因，鉴定出VWF等关键基因。'
+  }
   if (name === 'text_format_requirement') return '章节结构文本'
   if (name === 'domain_terminology_dictionary') return {
     use_mode: 'custom',
@@ -219,14 +228,14 @@ export const CUSTOM_BATCH_PAYLOADS: Record<string, Record<string, unknown>> = {
       { id: 'DOC1', text: '研究从GEO数据库获取糖尿病肾病转录组数据，利用WGCNA构建共表达网络，整合113种机器学习算法筛选特征基因，鉴定出VWF等关键基因。' },
       { id: 'DOC2', text: '提出融合轻量级卷积网络和动态注意力机制的缺陷检测模型，通过多尺度特征聚合增强缺陷表征，在工业缺陷数据集上提高检测精度。' },
     ],
-    professional_domain: 'biomedical_informatics',
+    // professional_domain 不传：按文本自动判定领域（契约默认行为，响应示例 auto_judged=true 与此对应）
     domain_classification_rules: { source: 'database', resource_id: 'RES-BUNDLED-DOMAIN-RULE' },
     manually_labeled_training_data: { source: 'database', resource_id: 'RES-BUNDLED-DOMAIN-GOLD' },
   },
 }
 
 export function payloadFor(tool: ToolDefinition, mode: InputMode): Record<string, unknown> {
-  return alignDemoPayloadWithApi(tool.requirementKey || '', mode, stripEmptyResourceDescriptors(payloadForImpl(tool, mode)))
+  return alignDemoPayloadWithApi(tool, mode, stripEmptyResourceDescriptors(payloadForImpl(tool, mode)))
 }
 
 /** 调用示例载荷与在线测试实际提交严格对齐（2026-10-15 用户定稿）。演示载荷是
@@ -236,8 +245,12 @@ export function payloadFor(tool: ToolDefinition, mode: InputMode): Record<string
  *  ② citation 批量文本：citation_metadata 实为"每篇一组"的嵌套数组（在线测试
  *     按篇构建），旧示例是平铺多条；citation_sentence_and_context 剔除 id 键；
  *  ③ 通用工具批量文本：主字段对象数组逐条补 title（在线测试每条含 title，
- *     与 document_title 数组按序对应，fund-move 的 project_name 同理在对象内） */
-function alignDemoPayloadWithApi(toolId: string, mode: InputMode, payload: Record<string, unknown>) {
+ *     与 document_title 数组按序对应，fund-move 的 project_name 同理在对象内）；
+ *  ④ 输入↔输出自洽（2026-10-16 用户反馈）：载荷文本与响应文本是两份独立快照
+ *     会漂移（如 zh-abstract 载荷是"智慧体育"文、响应 abstract 是另一篇）——
+ *     响应示例回显的 document.abstract 是权威输入，主文本字段/题目与之同步 */
+function alignDemoPayloadWithApi(tool: ToolDefinition, mode: InputMode, payload: Record<string, unknown>) {
+  const toolId = tool.requirementKey || ''
   const out: Record<string, unknown> = { ...payload }
   delete out.input_type
   if (mode === 'batch-text') {
@@ -261,7 +274,195 @@ function alignDemoPayloadWithApi(toolId: string, mode: InputMode, payload: Recor
       }
     }
   }
+  syncCitationCardsWithFullText(toolId, mode, out)
+  syncPayloadTextWithResponse(tool, mode, out)
   return out
+}
+
+/** citation 文本/批量文本：引用句卡片从全文重建（2026-10-16 修复）。旧演示
+ *  载荷的卡片是另一份快照的句子（中文卡片配英文全文，[12] 标记全文里根本没有），
+ *  而后端优先消费 citation_sentence_and_context → 响应回显的句子与全文脱节。
+ *  在线测试的真实行为是"从粘贴全文自动提取引用句卡片"，示例同款重建：按句
+ *  切分，含 [n] 标记的句子生成卡片（上文/下文取相邻句），载荷内部自洽。 */
+function syncCitationCardsWithFullText(toolId: string, mode: InputMode, payload: Record<string, unknown>) {
+  if (!toolId.startsWith('citation-') || (mode !== 'text' && mode !== 'batch-text')) return
+  const fullText = payload.scientific_document_full_text
+  if (typeof fullText !== 'string' || !fullText.trim()) return
+  const sentences = normalizeCitationLinebreaks(filterNonCitationLines(stripReferenceSection(fullText)))
+    .split(/(?<=[。！？!?])\s*|(?<=\.)\s+|\n+/).map(s => s.trim()).filter(Boolean)
+  const markerOf = (sentence: string) => sentence.match(/[\[［]\s*\d+(?:\s*[-–,，]\s*\d+)*\s*[\]］]/)?.[0] || ''
+  const cards: Array<Record<string, unknown>> = []
+  const seen = new Set<string>()
+  sentences.forEach((sentence, i) => {
+    const marker = markerOf(sentence)
+    if (!marker) return
+    if (looksLikeNonCitationLine(sentence)) return
+    const _dedupeKey = sentence.replace(/\s+/g, '')
+    if (seen.has(_dedupeKey)) return
+    seen.add(_dedupeKey)
+    const subSpan = sentence.replace(/[\[［]\s*\d+(?:\s*[-–,，]\s*\d+)*\s*[\]］]/g, '').replace(/\s+/g, ' ').trim()
+    cards.push({
+      citation_sentence: sentence,
+      previous_context: i > 0 ? sentences[i - 1] : '（文档开头，无上文）',
+      next_context: i + 1 < sentences.length ? sentences[i + 1] : '（文档结尾，无下文）',
+      citation_marker: marker,
+      // 与在线测试实发字段一致（2026-10-18 手动提取口径）：整句去标记的语义片段
+      citation_sub_span: subSpan,
+    })
+  })
+  if (cards.length) payload.citation_sentence_and_context = cards
+}
+
+/** PDF 断行文本整形（2026-10-18）：双栏/换行 PDF 的纯文本有连字符断词
+ *  （"in-\nto"）与行中断句——切句前先合并断词与单换行（空行=段落边界保留），
+ *  否则"完整一整句"口径会把半句当整句（实测示例文本 9 卡中 5 张是半句） */
+export function normalizeCitationLinebreaks(text: string): string {
+  return text
+    .replace(/([A-Za-z])-\s*\n\s*/g, '$1')
+    .replace(/(?<!\n)\n(?!\n)/g, ' ')
+}
+
+/** 引用句提取的文本预处理（2026-10-18 用户实测反馈：参考文献条目被解析成
+ *  引用句卡片，如 "[1]刘展志,曾子芮.数字化赋能…[J].运动精品,2025,44(3)."）。
+ *  与后端 _extract_citations 同口径的两层确定性过滤：
+ *  ① 截断参考文献/致谢/附录章节——其后的内容不产引用句；
+ *  ② 参考文献条目句（[n] 开头 + [J]/[M]/[C]/[D]/[N] 类型标记或年卷期格式）与
+ *     作者署名行（"张三[1] 李四[2]"式编号列表）剔除 */
+export function stripReferenceSection(text: string): string {
+  // ① 标题截断（宽松变体：markdown 标题/加粗/字间空格，行锚定）
+  const headingRe = /^[ \t]*#{0,4}[ \t]*\**[ \t]*(?:参\s*考\s*文\s*献|R\s*e\s*f\s*e\s*r\s*e\s*n\s*c\s*e\s*s|REFERENCES|致\s*谢|A\s*c\s*k\s*n\s*o\s*w\s*l\s*e\s*d\s*g\S{0,10}|附\s*录|A\s*p\s*p\s*e\s*n\s*d\s*i\s*x)\**[ \t]*[：:．.]?[ \t]*$/m
+  const m = text.match(headingRe)
+  const cut = m && m.index != null ? text.slice(0, m.index) : text
+  // ② 条目序列截断（2026-10-18 用户定稿架构：先去参考文献区再解析引用句）：
+  // 标题被解析器吞掉/压行时靠条目形态定位——正文行几乎不以 [n] 开头，
+  // 某行以 [n]/［n］ 开头且后续 4 个非空行中还有条目行 → 参考文献区起点，
+  // 从该行整段截断
+  const lines = cut.split('\n')
+  const entryStart = /^\s*[\[［]\d+(?:[-–,，]\d+)*[\]］]/
+  for (let i = 0; i < lines.length; i++) {
+    if (!entryStart.test(lines[i])) continue
+    let checked = 0
+    let follow = 0
+    for (let j = i + 1; j < lines.length && checked < 4; j++) {
+      if (!lines[j].trim()) continue
+      checked += 1
+      if (entryStart.test(lines[j])) follow += 1
+    }
+    if (follow >= 1) return lines.slice(0, i).join('\n')
+  }
+  return cut
+}
+
+export function looksLikeNonCitationLine(sentence: string): boolean {
+  // 图/表标题句（2026-10-18 用户实测：换行合并后"表 2 强度参数…[30]…"出现在
+  // 句首——行级过滤只删行首，句级再兜一层）
+  if (/^(表\s*\d+|Table\s*\d+|图\s*\d+|Fig\.?\s*\d+)/i.test(sentence.trim())) return true
+  // 表格体/公式残留句（2026-10-20 socialbot.pdf 实测：MinerU 把性能对比表黏成
+  // 一行，"VCDN[13]98.6298.95…"带标记被当引用句）——与后端 _is_table_or_formula_line
+  // 同口径四信号：黏连小数 / 标记后紧跟数字≥2 / LaTeX 残留 / "一一"占位+标记
+  const glued = sentence.replace(/\s+/g, '')
+  if ((glued.match(/\d{1,3}\.\d{2,}(?=\d)/g) || []).length >= 2) return true
+  if ((sentence.match(/[\]］]\d/g) || []).length >= 2) return true
+  if (/\\mathrm|\\left\s*\[|\\right\s*\]|\$\{/.test(sentence)) return true
+  if (/一一/.test(glued) && /[\[［]\s*\d/.test(glued)) return true
+  // ⑤ 黏连综述表（socialbot 表5 实测：四列黏成 1371 字单"句"、12 个标记组、
+  // 无小数无 LaTeX）：单句标记组 ≥5 且长度 ≥250 字判表格块（正文枚举句 ≤150 字）
+  if ((sentence.match(/[\[［]\s*\d+(?:\s*[-–,，]\s*\d+)*\s*[\]］]/g) || []).length >= 5 && sentence.length >= 250) return true
+  // ⑥ 表头英文黏连（MinerU 拼接列头）："ModelDescription""Key featuresData"
+  if (/(?:Model|Method|Dataset|Approach|Framework)(?:Description|Features|Data|Used)/.test(glued)) return true
+  // 参考文献条目：[n] 开头 + 著录特征（类型标记 / 年,卷( / 年,( ）
+  if (/^\s*\[\d+(?:[-–,，]\d+)*\]\s*.+(?:\[[JMCDN]\]|\d{4}\s*[,，]\s*\d+\s*\(|\d{4}\s*[,，]\s*\()/.test(sentence)) return true
+  // 英文参考文献条目（2026-10-18 用户实测漏网）：无 [J]/年卷期特征的西文条目。
+  // 统一"作者块"判定：[n] 开头 + 两个名字单元（各 1-5 个大写开头词，涵盖全名
+  // "Jiang Xiaoxiang"、缩写 "Smith J"、多缩写 "Tang P M"）由逗号/and/& 连接。
+  // 位置信号：正文引用句标记在句中/句尾，条目标记在句首——不误伤
+  if (/^\s*\[\d+(?:[-–,，]\d+)*\]\s*(?:[A-ZÀ-Þ][\wÀ-ÿ.]*\s+){0,4}[A-ZÀ-Þ][\wÀ-ÿ.]*\s*(?:,\s*|\sand\s+|&\s+)(?:[A-ZÀ-Þ][\wÀ-ÿ.]*\s+){0,4}[A-ZÀ-Þ][\wÀ-ÿ.]*/.test(sentence)) return true
+  // 英文条目年份收尾特征：句中以 ". 2023." / ", 2023." 等年份标点收束
+  if (/^\s*\[\d+(?:[-–,，]\d+)*\]\s*.*[.,;]\s*(?:19|20)\d{2}[a-z]?\s*[.,;:]?\s*$/.test(sentence) && !/[。！？]/.test(sentence)) return true
+  // 作者署名行：名字[编号组] 以逗号/分号连接、无陈述动词（后端同款判据）
+  if (/^(?:[一-鿿]{2,4}|[A-ZÀ-Þ][\wÀ-ÿ]*(?:\s+[A-ZÀ-Þ][\wÀ-ÿ]*)*)\s*\[\d[^]]*\]\s*(?:[,，;；]\s*(?:[一-鿿]{2,4}|[A-ZÀ-Þ][\wÀ-ÿ]*(?:\s+[A-ZÀ-Þ][\wÀ-ÿ]*)*)\s*\[\d[^]]*\]\s*)+[,。.;；]?$/.test(sentence.trim())) return true
+  return false
+}
+
+/** 切句前的行级过滤（2026-10-18 用户实测：表格标题行"表 2 所选地震动强度参数
+ *  …[30]…"被当引用句）——与后端 _extract_citations 的行清理同口径：markdown
+ *  表格行（含 |）、图/表标题行、mineru 图片行剔除，公式碎片行（无 CJK/字母
+ *  主导内容）一并去掉 */
+export function filterNonCitationLines(text: string): string {
+  return text.split('\n')
+    .filter(line => {
+      const s = line.trim()
+      if (!s) return true
+      if (s.includes('|')) return false                        // markdown 表格行
+      // 黏连表格体行（MinerU 把表格体黏成一行，无 | 分隔）：与句级四信号同口径
+      const gluedLine = s.replace(/\s+/g, '')
+      if ((gluedLine.match(/\d{1,3}\.\d{2,}(?=\d)/g) || []).length >= 2) return false
+      if ((s.match(/[\]］]\d/g) || []).length >= 2) return false
+      if (/\\mathrm|\\left\s*\[|\\right\s*\]|\$\{/.test(s)) return false
+      // ⑤ 只在句级生效：行级一个段落行天然含多句多标记（相关工作整段），行级
+      // 应用会把整段连坐误杀（实测 24 卡掉到 9 卡）——此处置空，由句级兜住
+      if (/(?:Model|Method|Dataset|Approach|Framework)(?:Description|Features|Data|Used)/.test(gluedLine)) return false
+      if (/^(表\s*\d+|Table\s*\d+|图\s*\d+|Fig\.?\s*\d+)/i.test(s)) return false  // 图/表标题行
+      if (/^!?\[.*\]\(images\/.*\)\s*$/.test(s)) return false  // mineru 图片行
+      // 公式碎片行：CJK+字母+数字之外的字符占比过高（LaTeX/符号汤）
+      const meaningful = (s.match(/[一-鿿A-Za-z0-9]/g) || []).length
+      if (meaningful < s.length * 0.3) return false
+      return true
+    })
+    .join('\n')
+}
+
+/** 主文本字段探测：载荷中最长的字符串值（≥40 字，排除题目/参数类短字段） */
+function demoMainTextField(payload: Record<string, unknown>): string | null {
+  let mainKey: string | null = null
+  let mainLen = 39
+  for (const [key, value] of Object.entries(payload)) {
+    if (typeof value !== 'string' || value.length <= mainLen) continue
+    mainKey = key
+    mainLen = value.length
+  }
+  return mainKey
+}
+
+const isPlainEchoText = (value: unknown): value is string =>
+  typeof value === 'string' && value.trim().length >= 40 && !/^\s*[[{]/.test(value)
+
+function syncPayloadTextWithResponse(tool: ToolDefinition, mode: InputMode, payload: Record<string, unknown>) {
+  let data: any
+  try { data = (demoResponseForMode(tool.requirementKey || '', tool, mode) as any)?.data } catch { return }
+  if (!data || typeof data !== 'object') return
+  const titleKeys = ['document_title', 'project_name']
+  if (mode === 'batch-text' && Array.isArray(data.results)) {
+    // 批量：逐条与 results[i].result 回显文本对齐（回显为 JSON 串的旧快照跳过）
+    const abstracts = (data.results as Array<Record<string, unknown>>).map(item => {
+      const result = (item as any)?.result
+      return result?.document?.abstract ?? null
+    })
+    for (const [key, value] of Object.entries(payload)) {
+      if (!Array.isArray(value) || !value.length || typeof value[0] !== 'object') continue
+      payload[key] = value.map((item, i) => {
+        if (!item || typeof item !== 'object') return item
+        const abstract = abstracts[i]
+        if (!isPlainEchoText(abstract)) return item
+        const text = (item as Record<string, unknown>).text
+        return typeof text === 'string' && text !== abstract ? { ...item, text: abstract } : item
+      })
+    }
+    return
+  }
+  if (Array.isArray(data.results) || Array.isArray(data)) return
+  const abstract = data.document?.abstract
+  const echoTitle = typeof data.document_title === 'string' && data.document_title.trim()
+    ? data.document_title : (typeof data.document?.title === 'string' && data.document.title.trim() ? data.document.title : null)
+  if (isPlainEchoText(abstract)) {
+    const mainKey = demoMainTextField(payload)
+    if (mainKey && payload[mainKey] !== abstract) payload[mainKey] = abstract
+  }
+  if (echoTitle) {
+    for (const key of titleKeys) {
+      if (typeof payload[key] === 'string' && payload[key] !== echoTitle) payload[key] = echoTitle
+    }
+  }
 }
 
 function payloadForImpl(tool: ToolDefinition, mode: InputMode): Record<string, unknown> {
@@ -402,6 +603,10 @@ const RESOURCE_FIELD_NAMES = new Set([
 // 元数据键直通（2026-09-15）：部分工具的 params 模板未登记 document_title（如
 // NER 系只列 text/file），按模板过滤会把题目键丢弃——弹窗文献列落"当前结果"
 const METADATA_FIELD_NAMES = new Set(['document_title', 'project_name'])
+// citation 文件模式的引用句卡片直通（2026-10-18 修复）：file 模式文档模板无
+// citation_sentence_and_context 键，按模板过滤会把自动提取的卡片静默丢掉
+// （实测卡片 5 张、请求不带卡片走后端自动抽取）——在线测试实发字段须直通
+const CITATION_CARD_FIELD_NAMES = new Set(['citation_sentence_and_context', 'citation_contexts_by_file', 'citation_metadata_by_file', 'reference_entries', 'reference_entries_by_file'])
 function stripEmptyResourceDescriptors(payload: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {}
   for (const [key, value] of Object.entries(payload)) {
@@ -437,6 +642,7 @@ export function requestPayloadFor(
   // 若按模板过滤会把用户上传的资源 File 一并丢弃——请求静默退回内置资源
   return Object.fromEntries(Object.keys(values).flatMap(key =>
     key in template || RESOURCE_FIELD_NAMES.has(key) || METADATA_FIELD_NAMES.has(key)
+      || CITATION_CARD_FIELD_NAMES.has(key)
       ? [[key, values[key]]] : [],
   ))
 }
@@ -647,6 +853,25 @@ export function requestParameterRowsFor(tool: ToolDefinition, mode: InputMode) {
       rows.push([field, 'file (.json)', status || 'optional', status === 'required'
         ? desc
         : `可选上传资源：${desc}`])
+    }
+  }
+  // 引用句识别文件模式的卡片/元数据可选字段（2026-10-19 同步：在线测试文件
+  // 模式会随请求携带这些字段——单文件带整句卡片走信任路径（输出引用句数=
+  // 卡片数），批量文件按文件顺序对位；不提供时走后端自动抽取）
+  if (toolId.startsWith('citation-')) {
+    const extra: Array<[string, string]> = mode === 'file'
+      ? [['citation_sentence_and_context', '引用句卡片数组（完整一整句为一条）。提供时走信任卡片路径：输出引用句数=卡片数；不提供由后端自动抽取'],
+         ['citation_metadata', '被引文献元数据数组（标记/作者/题名/年份/来源），作为意图/情感判定的辅助因素'],
+         ['reference_entries', '参考文献原始条目（每行一条）。与解析出的元数据一并提供，作判定辅助因素']]
+      : mode === 'batch'
+        ? [['citation_contexts_by_file', '逐文件引用句卡片（数组的数组，外层下标=文件序）。提供时各文件输出引用句数=该文件卡片数'],
+           ['citation_metadata_by_file', '逐文件被引文献元数据（数组的数组，与文件对位）'],
+           ['reference_entries_by_file', '逐文件参考文献原始条目（字符串数组，与文件对位）']]
+        : mode === 'batch-text'
+          ? [['reference_entries', '参考文献原始条目（字符串数组，逐条与引用数据对位）']]
+          : []
+    for (const [field, desc] of extra) {
+      if (!rows.some(item => item[0] === field)) rows.push([field, mode === 'batch' && field === 'reference_entries_by_file' ? 'string[]' : 'object[]', 'optional', `可选：${desc}`])
     }
   }
   return rows
