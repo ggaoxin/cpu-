@@ -1,0 +1,35 @@
+FROM 192.168.152.88:32001/zp-public/python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple \
+    MINERU_DEVICE_MODE=cpu \
+    MINERU_MODEL_SOURCE=local \
+    MINERU_API_MAX_CONCURRENT_REQUESTS=1 \
+    MINERU_PROCESSING_WINDOW_SIZE=8 \
+    OMP_NUM_THREADS=4 \
+    MKL_NUM_THREADS=4 \
+    MINERU_TOOLS_CONFIG_JSON=/models/mineru.json
+
+WORKDIR /opt/mineru
+
+RUN python -c "import platform; assert platform.machine() in ('aarch64', 'arm64'), 'Build this image on Linux ARM64'" \
+    && sed -i 's|http://deb.debian.org/debian|https://mirrors.tuna.tsinghua.edu.cn/debian|g; s|http://deb.debian.org/debian-security|https://mirrors.tuna.tsinghua.edu.cn/debian-security|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+       ca-certificates build-essential libgomp1 libgl1 libglib2.0-0 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN python -m pip install --upgrade pip \
+    && python -m pip install \
+       --index-url https://download.pytorch.org/whl/cpu/ \
+       torch==2.8.0 torchvision==0.23.0 \
+    && python -m pip install "mineru[pipeline]==3.4.5" \
+    && python -m pip check \
+    && python -c "import torch, torchvision, onnxruntime, mineru.cli.fast_api; print('MinerU imports OK')" \
+    && mineru-api --help >/dev/null
+
+EXPOSE 8899
+
+CMD ["mineru-api", "--host", "0.0.0.0", "--port", "8899"]
