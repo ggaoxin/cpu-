@@ -7,7 +7,7 @@ ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
 #RUN npm install
 RUN npm install --registry=http://192.168.152.88:30100/repository/npmrep/
 COPY . .
-# 公网网关（edu.itic-sci.com）把服务挂在 /dma/sem/ 下且只转发带该前缀的路径，
+# 公网网关把服务挂在 /dma/sem/ 下且只转发带该前缀的路径，
 # API 请求与页面路由的前缀需在构建期烘焙进产物；内网根路径访问由
 # nginx.conf 中 /dma/sem/ 内部重写兜底，两种入口共用同一份产物
 ARG PUBLIC_BASE=/dma/sem
