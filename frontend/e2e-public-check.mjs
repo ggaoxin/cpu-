@@ -1,10 +1,9 @@
-import siteConfig from './site.config.json' with { type: 'json' }
 // 一次性公网实测：复现用户报障操作（语步识别·单文本），验证 /dma/sem/ 下在线测试可用
 import { chromium } from 'playwright'
 
 const TITLE = '基于深度学习的工业设备故障预警方法研究'
 const ABSTRACT = '针对传统工业设备故障预警模型特征提取能力弱、预测精度不足的问题，本文提出一种融合多尺度特征的深度学习故障预警方法。首先采集设备运行时序传感数据，利用多通道卷积模块提取不同周期的运行特征;再结合门控循环单元捕捉时序依赖关系，构建端到端预警模型。在某钢厂电机实测数据集上开展对比实验，结果表明该方法故障识别准确率达到96.3%，相比经典LSTM模型准确率提升7.8%，能够提前预判潜在故障,可为工业设备运维决策提供技术支撑。'
-const URL = `${siteConfig.base_url.replace(/\/+$/, '')}/dma/sem/`
+const URL = 'https://edu.itic-sci.com/dma/sem/'
 
 const browser = await chromium.launch()
 const page = await browser.newPage({ viewport: { width: 1400, height: 900 }, ignoreHTTPSErrors: true })

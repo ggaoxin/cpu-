@@ -1,5 +1,3 @@
-import siteConfig from '../../site.config.json' with { type: 'json' }
-import { apiUrl } from '../services/api'
 import type { CallType, InputMode, ToolDefinition } from '../types'
 import { requirementContracts } from '../data/requirement-contracts.ts'
 import { demoResponseForMode } from '../data/tool-overrides.ts'
@@ -1006,10 +1004,7 @@ function cleanExampleText(obj: unknown): unknown {
 }
 
 export function buildCallCode(tool: ToolDefinition, mode: InputMode, callType: CallType) {
-  // 域名集中在 site.config.json；子路径和接口前缀沿用实际请求的配置。
-  const requestUrl = new URL(apiUrl(endpointFor(tool, mode)), `${siteConfig.base_url.replace(/\/+$/, '')}/`)
-  const baseUrlLiteral = JSON.stringify(requestUrl.origin)
-  const endpoint = `${requestUrl.pathname}${requestUrl.search}`
+  const endpoint = endpointFor(tool, mode)
   const payload = cleanExampleText(payloadFor(tool, mode)) as Record<string, unknown>
   if (tool.documentType === 'structured-review' && callType === 'api' && mode === 'batch') {
     return `import json
@@ -1017,8 +1012,7 @@ import mimetypes
 import os
 import requests
 
-base_url = ${baseUrlLiteral}
-url = f"{base_url}${endpoint}"
+url = "https://api.example.com${endpoint}"
 headers = {"Authorization": "Bearer YOUR_API_KEY"}
 file_paths = ["paper_01.pdf", "paper_02.docx"]
 metadata = json.loads(r'''${JSON.stringify((payload as any).document_metadata, null, 2)}''')
@@ -1045,8 +1039,7 @@ finally:
 import requests
 
 # 语言检测、章节定位、阈值、模型策略和返回控制由服务内部自适应完成
-base_url = ${baseUrlLiteral}
-url = f"{base_url}${endpoint}"
+url = "https://api.example.com${endpoint}"
 headers = {
     "Content-Type": "application/json",
     "Authorization": "Bearer YOUR_API_KEY"
@@ -1066,9 +1059,8 @@ print(response.json())`
     return `import json
 from semantic_toolkit_sdk import SemanticToolkitClient
 
-base_url = ${baseUrlLiteral}
 client = SemanticToolkitClient(
-    base_url=base_url,
+    base_url="https://api.example.com",
     api_key="YOUR_API_KEY"
 )
 
@@ -1087,9 +1079,9 @@ print(result)`
     const values = Array.isArray(fileEntry[1]) ? fileEntry[1] : [fileEntry[1]]
     const paths = JSON.stringify(values.map(value => String(value).replace(/^@/, '')))
     const formData = Object.fromEntries(Object.entries(payload).filter(([key]) => key !== field))
-    return `import json\nimport mimetypes\nimport os\nimport requests\n\nbase_url = ${baseUrlLiteral}\nurl = f"{base_url}${endpoint}"\nheaders = {"Authorization": "Bearer YOUR_API_KEY"}\nfile_paths = ${paths}\nstreams = []\nfiles = []\ntry:\n    for path in file_paths:\n        stream = open(path, "rb")\n        streams.append(stream)\n        mime = mimetypes.guess_type(path)[0] or "application/octet-stream"\n        files.append(("${field}", (os.path.basename(path), stream, mime)))\n    form_values = json.loads(r'''${JSON.stringify(formData, null, 2)}''')\n    data = {\n        key: json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else value\n        for key, value in form_values.items()\n    }\n    response = requests.post(url, headers=headers, files=files, data=data, timeout=300)\n    print(response.json())\nfinally:\n    for stream in streams:\n        stream.close()`
+    return `import json\nimport mimetypes\nimport os\nimport requests\n\nurl = "https://api.example.com${endpoint}"\nheaders = {"Authorization": "Bearer YOUR_API_KEY"}\nfile_paths = ${paths}\nstreams = []\nfiles = []\ntry:\n    for path in file_paths:\n        stream = open(path, "rb")\n        streams.append(stream)\n        mime = mimetypes.guess_type(path)[0] or "application/octet-stream"\n        files.append(("${field}", (os.path.basename(path), stream, mime)))\n    form_values = json.loads(r'''${JSON.stringify(formData, null, 2)}''')\n    data = {\n        key: json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else value\n        for key, value in form_values.items()\n    }\n    response = requests.post(url, headers=headers, files=files, data=data, timeout=300)\n    print(response.json())\nfinally:\n    for stream in streams:\n        stream.close()`
   }
-  return `import json\nimport requests\n\nbase_url = ${baseUrlLiteral}\nurl = f"{base_url}${endpoint}"\nheaders = {\n    "Content-Type": "application/json",\n    "Authorization": "Bearer YOUR_API_KEY"\n}\npayload = json.loads(r'''${JSON.stringify(payload, null, 2)}''')\n\nresponse = requests.post(url, headers=headers, json=payload, timeout=300)\nprint(response.json())`
+  return `import json\nimport requests\n\nurl = "https://api.example.com${endpoint}"\nheaders = {\n    "Content-Type": "application/json",\n    "Authorization": "Bearer YOUR_API_KEY"\n}\npayload = json.loads(r'''${JSON.stringify(payload, null, 2)}''')\n\nresponse = requests.post(url, headers=headers, json=payload, timeout=300)\nprint(response.json())`
 }
 
 export const pretty = (value: unknown) => JSON.stringify(value, null, 2)

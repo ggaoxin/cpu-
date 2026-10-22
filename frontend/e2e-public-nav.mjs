@@ -1,11 +1,10 @@
-import siteConfig from './site.config.json' with { type: 'json' }
 // 侧边栏全工具跳转验证（部署后实测，公网 + 内网双入口）
 import { chromium } from 'playwright'
 import { groups } from './src/data/prototype.generated.js'
 
 const expectedTools = groups.flatMap(g => g.items.map(([id]) => id))
 const TARGETS = [
-  ['公网 /dma/sem', `${siteConfig.base_url.replace(/\/+$/, '')}/dma/sem`, []],
+  ['公网 /dma/sem', 'https://edu.itic-sci.com/dma/sem', []],
   // 内网额外验证带前缀直访；公网 origin 已含 /dma/sem，无需（也无法）再拼第二层前缀
   ['内网根路径', 'http://127.0.0.1:8080', ['http://127.0.0.1:8080/dma/sem/tool/en-abstract-move']],
 ]
