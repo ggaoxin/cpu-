@@ -27,7 +27,7 @@ RUN python -m pip install --upgrade pip \
        torch==2.8.0 torchvision==0.23.0 \
     && python -m pip install "mineru[pipeline]==3.4.5" "six==1.17.0" \
     && python -m pip check \
-    && python -c "import torch, torchvision, onnxruntime, mineru.cli.fast_api; print('MinerU imports OK')" \
+    && python -c "import six, torch, torchvision, onnxruntime, mineru.cli.fast_api; import mineru.backend.pipeline.pipeline_analyze; print('MinerU pipeline imports OK')" \
     && mineru-api --help >/dev/null
 
 EXPOSE 8899
