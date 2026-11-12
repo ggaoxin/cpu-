@@ -211,12 +211,17 @@ def _is_table_or_formula_line(sent: str) -> bool:
 
 
 def _extract_citation_contexts(document_text: str, limit: int = 30) -> list:
-    """定位带引用标记([1]/[2,3]/[4-6])的句子,取前句/后句为上下文。
+    """定位引用句并取前句/后句为上下文（2026-11-04 评测驱动重构）。
 
-    句内含多个文献编号时按编号拆分为多条:citation_sentence 保留完整原句,
-    citation_marker 绑定单个编号,citation_sub_span 为该编号所在子句的局部
-    语义片段(意图判定优先采用)。返回 contexts 条目(含 previous_context/
-    next_context 与内部 _marker_nums),超出 limit 截断。
+    识别三类标记形态（SciCite 8190 条语料评测：旧版只认方括号、覆盖 34.6%）：
+    ① 方括号 [1]/[2,3]/[4-6]；② 作者-年份 Hickey et al. (2012)/Smith and
+    Jones (2012)；③ 句中圆括号数字 (12)/(12,15)——不取句首组（公式引用
+    "(66) we can get…" 常见于句首）。表格/公式行仍按既有信号过滤。
+
+    判定粒度：整句一条卡片（citation_marker=首个标记，citation_markers=全部，
+    _marker_nums=全部编号供元数据匹配）——旧版按编号拆多条+citation_sub_span
+    局部片段判定，实测比整句判定低 15-25 个百分点（多标记句 38.5% vs 整句
+    卡片路径 83.3%），与用户手工卡片口径对齐后统一走整句。
     """
     # 全角标记归一化（与引擎 _extract_citations 同款）：中文期刊 PDF 常用
     # ［1］/［1-2］/［1，2］，_CITE_MARKER_RE 只认半角（LSTM.pdf 34 处全角
@@ -224,30 +229,68 @@ def _extract_citation_contexts(document_text: str, limit: int = 30) -> list:
     document_text = re.sub(
         r"［\s*([0-9\-–,，\s]+?)\s*］",
         lambda m: "[" + m.group(1).replace("，", ",") + "]", document_text)
+    # 作者-年份引用（大小写姓首字母大写，允许 and/& 连接、et al.；年份带括号）
+    author_year_re = re.compile(
+        r"\b[A-Z][a-z]+(?:[-'’][A-Z][a-z]+)?"
+        r"(?:\s+(?:and|&)\s+[A-Z][a-z]+|\s+et\s+al\.?)?"
+        r"\s*\(\s*(?:19|20)\d{2}[a-z]?\s*,?\s*\)")
+    # 括号式作者-年份引注组（SciCite 语料主流形态，100/102 未命中属此类）：
+    # "(Korobova et al., 2013)"、"(Simon, 1996)"、"(Tuxen et al, 1995; Meyer
+    # and Rustin, 2000)"——整组在圆括号内、以大写姓名开头、以年份结尾。
+    # 要求以大写字母开头排除 "(established in 2012)" 类叙述括号
+    paren_author_year_re = re.compile(
+        r"\(\s*[A-Z][A-Za-z'’\-]+[^()]{0,80}?\b(?:19|20)\d{2}[a-z]?\s*\)")
+    # 中文姓名-年份（与 cr_intent.yaml 引用模式同款）：张三(2020)、李四等(2019)、
+    # 王五（2021）——中文文献常用形态
+    zh_author_year_re = re.compile(
+        r"[一-鿿]{2,6}等?\s*[\(（]\s*(?:19|20)\d{2}\s*[\)）]")
+    # 句中圆括号数字组（非 4 位年份；限制句中位置防公式引用误报）
+    paren_num_re = re.compile(r"\(\s*\d{1,3}(?:\s*[,;，]\s*\d{1,3})*\s*\)")
     sentences = _split_sentences_for_citation(document_text)
     contexts = []
     for i, sent in enumerate(sentences):
-        markers = _CITE_MARKER_RE.findall(sent)
-        if not markers:
-            continue
         if _is_table_or_formula_line(sent):
             continue  # 表格体/公式残留行不作为引用句（2026-10-20 socialbot 实测）
-        nums = []
-        for m in markers:
-            nums.extend(_marker_nums_of(m))
-        if not nums:
-            continue
-        for num in sorted(set(nums)):
-            contexts.append({
-                "citation_sentence": sent,
-                "previous_context": sentences[i - 1] if i > 0 else "（文档开头，无上文）",
-                "next_context": sentences[i + 1] if i + 1 < len(sentences) else "（文档结尾，无下文）",
-                "citation_marker": f"[{num}]",
-                "citation_sub_span": _citation_sub_span(sent, num),
-                "_marker_nums": [num],
-            })
-            if len(contexts) >= limit:
-                return contexts
+        markers = _CITE_MARKER_RE.findall(sent)
+        if markers:
+            nums = []
+            for m in markers:
+                nums.extend(_marker_nums_of(m))
+            if not nums:
+                continue
+            # findall 返回组内容（"1,2-3"），补回方括号作标记文本
+            marker_text = f"[{markers[0]}]"
+            citation_markers = [f"[{m}]" for m in markers]
+        else:
+            ay = (author_year_re.search(sent) or paren_author_year_re.search(sent)
+                  or zh_author_year_re.search(sent))
+            if ay:
+                nums, marker_text, citation_markers = [], ay.group(), [ay.group()]
+            else:
+                pn = None
+                for m in paren_num_re.finditer(sent):
+                    if m.start() >= 25:   # 句首圆括号数字多为公式/图表引用，不判
+                        pn = m
+                        break
+                if not pn:
+                    continue
+                nums, marker_text, citation_markers = [], pn.group(), [pn.group()]
+        contexts.append({
+            # 句内空白规范化（2026-11-10 测试用例 TC-229：标题行无句末标点会与
+            # 正文首句并成同一段，段内换行被压扁后 context.before 显示为
+            # "…图像分类研究本文围绕…"粘连——统一压成单空格，至少词界可读）
+            "citation_sentence": re.sub(r"\s+", " ", sent).strip(),
+            "previous_context": (re.sub(r"\s+", " ", sentences[i - 1]).strip()
+                                 if i > 0 else "（文档开头，无上文）"),
+            "next_context": (re.sub(r"\s+", " ", sentences[i + 1]).strip()
+                             if i + 1 < len(sentences) else "（文档结尾，无下文）"),
+            "citation_marker": marker_text,
+            "citation_markers": citation_markers,
+            "_marker_nums": sorted(set(nums)),
+            "_card_index": len(contexts) + 1,
+        })
+        if len(contexts) >= limit:
+            return contexts
     return contexts
 
 
@@ -688,10 +731,11 @@ class ToolIntegrationService:
             return self._validation_error(contract, request_id, input_type, started, str(error_summary))
 
         # 全部失败且错误同类（2026-09-10 用户需求）：批量上传整批同类错误（如英文论文
-        # 全部进中文工具的语言不匹配）不逐条重复 6 次，直接返回一条干净的错误提示
+        # 全部进中文工具的语言不匹配）不逐条重复 6 次，直接返回一条干净的错误提示；
+        # "未在文件…未检测到摘要"（2026-11-07 无摘要文献）同款升级 42201
         if status is TaskStatus.FAILED and results:
             _all_errors = [str(r.get("error") or "") for r in results if r.get("error")]
-            _common_prefixes = ("语言不匹配", "文件解析失败", "预解析结果已过期")
+            _common_prefixes = ("语言不匹配", "文件解析失败", "预解析结果已过期", "未在文件")
             for _prefix in _common_prefixes:
                 if _all_errors and all(e.startswith(_prefix) for e in _all_errors):
                     self.repository.update_task_status(
@@ -824,6 +868,51 @@ class ToolIntegrationService:
                 "error": error, "result": {},
             }
 
+    def _clone_group_from_result(
+        self,
+        *,
+        task_id: str,
+        tool_id: str,
+        contract: ToolContract,
+        index: int,
+        group: List[InputItem],
+        payload: Dict[str, Any],
+        template: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """批内同输入副本复用（2026-11-10 测试问题用例 C 类）：与首个相同输入
+        共享一次 GLM 结果（深拷贝独立落库），保证相同输入批内结果完全一致。
+        仅做 DB 操作不打 GLM，毫秒级完成。"""
+        import copy as _copymod
+        source = dict(group[0].source) if len(group) == 1 else {"input_count": len(group)}
+        item_id = self.repository.create_item(task_id, index, source)
+        self.repository.update_item(item_id, "running")
+        input_id = group[0].input_id if len(group) == 1 else None
+        try:
+            normalized = _copymod.deepcopy(template.get("result") or {})
+            record_id = _id("rec")
+            self._attach_result_identity(tool_id, normalized, task_id, record_id, payload)
+            self.repository.save_result(ResultRecord(
+                id=record_id,
+                task_id=task_id,
+                task_item_id=item_id,
+                tool_id=tool_id,
+                backend_code=contract.backend_code,
+                result=normalized,
+            ))
+            self.repository.update_item(item_id, "succeeded")
+            return {
+                "index": index, "item_id": item_id, "record_id": record_id,
+                "status": "succeeded", "input_id": input_id,
+                "file_name": source.get("file_name"), "source": source, "result": normalized,
+            }
+        except Exception as exc:  # noqa: BLE001
+            self.repository.update_item(item_id, "failed", str(exc))
+            return {
+                "index": index, "item_id": item_id, "record_id": None, "status": "failed",
+                "input_id": input_id, "file_name": source.get("file_name"), "source": source,
+                "error": str(exc), "result": {},
+            }
+
     def _run_groups_concurrent(
         self,
         *,
@@ -854,21 +943,41 @@ class ToolIntegrationService:
         completed = 0
         workers = min(settings.GLM_MAX_CONCURRENCY, total)
 
+        # 批内同输入去重（2026-11-10 测试问题用例 C 类：批内两条完全相同文本各走
+        # 一次 GLM 得到不同结果——主分类号 TU352.1+1/TU311.3、实体类型 TOPIC/
+        # DATASET、关键词集合漂移等 TC-073/079/084/098/104/109/184/323）。相同
+        # 文本只执行首次，副本复用其结果独立落库——批内一致性有保证；跨请求的
+        # 非确定性是模型侧固有，不在此范围
+        _dup_of: Dict[int, int] = {}
+        _seen_key: Dict[str, int] = {}
+        for _gi, _grp in enumerate(execution_groups):
+            _key = "\n".join(i.text or "" for i in _grp)
+            if not _key.strip():
+                continue
+            if _key in _seen_key:
+                _dup_of[_gi] = _seen_key[_key]
+            else:
+                _seen_key[_key] = _gi
+        _clones_by_primary: Dict[int, List[int]] = {}
+        for _dup_i, _primary_i in _dup_of.items():
+            _clones_by_primary.setdefault(_primary_i, []).append(_dup_i)
+
         # 线程池（2026-09-08 回退自进程池）：fork 进程池继承 uvicorn socket fd，
         # 连续 4-5 次批量请求后子进程累积→后端崩溃（稳定性致命缺陷）。
         # GLM IO 是主耗时（释放 GIL），CPU 段已通过轮次合并从 ~3s/篇压到 ~1s/篇，
         # 线程并发的 GIL 开销可接受；sys.setswitchinterval(0.05) 已减轻切换。
         from concurrent.futures import ThreadPoolExecutor, as_completed
         _bucket: Dict[int, Dict[str, Any]] = {}
+        _templates: Dict[int, Dict[str, Any]] = {}
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="glm-group") as pool:
             _future_to_index = {
                 pool.submit(
                     self._execute_group_once,
                     task_id=task_id, tool_id=tool_id, contract=contract,
-                    index=index, group=group, params=params, payload=payload,
+                    index=index, group=execution_groups[index], params=params, payload=payload,
                     cancelled=cancelled,
                 ): index
-                for index, group in enumerate(execution_groups)
+                for index in range(total) if index not in _dup_of
             }
             for future in as_completed(_future_to_index):
                 index = _future_to_index[future]
@@ -888,10 +997,27 @@ class ToolIntegrationService:
                         failed_count += 1
                     completed += 1
                     snap_success, snap_failed, snap_done = success_count, failed_count, completed
+                _templates[index] = result
                 if self._task_cancelled(task_id):
                     cancelled.set()
                     for fut in _future_to_index:
                         fut.cancel()
+        # 副本复用（DB-only 快速路径，不打 GLM）：主输入失败时副本正常重跑一次
+        # （引擎失败常为瞬时超时，给副本独立机会）
+        for _primary_i, _clone_list in _clones_by_primary.items():
+            _template = _templates.get(_primary_i)
+            for _ci in _clone_list:
+                if _template and _template.get("status") == "succeeded":
+                    result = self._clone_group_from_result(
+                        task_id=task_id, tool_id=tool_id, contract=contract,
+                        index=_ci, group=execution_groups[_ci], payload=payload,
+                        template=_template)
+                else:
+                    result = self._execute_group_once(
+                        task_id=task_id, tool_id=tool_id, contract=contract,
+                        index=_ci, group=execution_groups[_ci], params=params, payload=payload,
+                        cancelled=cancelled)
+                _bucket[_ci] = result
         _results = [_bucket[i] for i in range(total)]
         # 按序收集进度（进程池 map 有序返回）
         success_count = sum(1 for r in _results if r["status"] == "succeeded")
@@ -948,6 +1074,36 @@ class ToolIntegrationService:
             value["file_name"] = str(source.get("file_name"))[:900]
             value.setdefault("title", value["file_name"])
             value.setdefault("document_title", value["file_name"])
+        # 文件/批量文本模式真实题名兜底（2026-11-10 测试问题用例 A 类，约 20 例）：
+        # 非摘要工具的文件通道此前不提取题名，title/document_title 回显上传文件名
+        # （TC-079/084/098/104/109/129/134/154/159/179/184/204/209/234/279/284/
+        # 304/309/354）；批量文本无逐条题目时为空（TC-123）。title 缺失或仍是
+        # 文件名兜底时，从解析文本头部提取论文真实题名（markdown 标题 / 摘要
+        # 锚点回溯 / 首题名行，与关键词工具同款提取器）覆盖兜底值
+        _fallback_title = (value.get("title") or "").strip()
+        _title_src = str(group[0].text or "")
+        # JSON 包装的批量文本（分类等工具把每篇 dict 转 JSON 字符串）：从其
+        # text/abstract 字段取正文做题名提取（2026-11-10 测试用例 TC-123：
+        # 批量文本无逐条题名时 document_title 为空——JSON 守卫跳过了提取）
+        if _title_src.lstrip()[:1] in ("{", "["):
+            try:
+                _doc = json.loads(_title_src)
+                if isinstance(_doc, dict):
+                    _title_src = str(_doc.get("text") or _doc.get("abstract")
+                                     or _doc.get("content") or "")
+            except (ValueError, TypeError):
+                _title_src = ""
+        if _title_src.strip() and _title_src.lstrip()[:1] not in ("{", "[") \
+                and (not _fallback_title
+                     or _fallback_title == str(source.get("file_name") or "").strip()):
+            try:
+                from application.service.semantic_service import SemanticApplicationService as _Svc
+                _real_title = _Svc._extract_paper_title(_title_src[:8000])
+            except Exception:  # noqa: BLE001 - 提取失败保持原兜底
+                _real_title = ""
+            if _real_title and 4 <= len(_real_title) <= 200:
+                value["title"] = _real_title
+                value["document_title"] = _real_title
         if value.get("input_type") == "upstream_records":
             value["text"] = group[0].text
         elif group[0].text:
@@ -955,7 +1111,13 @@ class ToolIntegrationService:
             # 给 document.abstract 补值——前端弹窗按字符范围定位每个语步（move.text
             # 在 abstract 内 indexOf 算起止）。单篇 text 输入时与 payload.text 一致，
             # setdefault 不覆盖；批量文件 payload 无 text，这里补上本篇 abstract。
-            value.setdefault("text", group[0].text)
+            # 空串视为缺失（2026-11-07 实测加固）：客户端把主输入字段发成空串时
+            # （如 preparsed 表单携带 chinese_scientific_abstract=""），键已存在使
+            # setdefault 失效 → normalizer 拿空 text → 定位/对齐全失效
+            if not str(value.get("text") or "").strip():
+                value["text"] = group[0].text
+            else:
+                value.setdefault("text", group[0].text)
         return value
 
     @staticmethod
@@ -1220,6 +1382,7 @@ class ToolIntegrationService:
                     # 为 None，由其后的 file_name 兜底）。放在 item_metadata 前，
                     # 让用户显式提供的 document_metadata.title 优先于文件提取值。
                     "title": value.get("title"),
+                    **({"_moves": value["_moves"]} if value.get("_moves") else {}),
                     **item_metadata,
                 }))
                 if _citation_cards_by_file and index < len(_citation_cards_by_file) \
@@ -1255,6 +1418,20 @@ class ToolIntegrationService:
             return [InputItem("cluster-result", json.dumps(upstream_result, ensure_ascii=False), {"source_task_id": payload["cluster_task_id"]})] if upstream_result else []
 
         texts = payload.get("document_set") or payload.get("documents") or payload.get("texts")
+        # 文档主字段列表直通（2026-11-10 测试用例 TC-223/248：批量文本接口按
+        # API 文档用主字段名（scientific_document_full_text=[...]）传列表时，
+        # 此前映射不到 texts → "没有可处理的输入数据"422——文档字段与内部
+        # texts 键等价。仅限 input_type=texts 的批量文本场景（citation 的
+        # citation_sentence_and_context 等列表主字段走各自的专用分支，不在此
+        # 映射）；主字段名来自 Vue 契约
+        if not texts and str(payload.get("input_type") or "") == "texts":
+            try:
+                from config.vue_contracts import get_vue_contract
+                _pf = get_vue_contract(contract.tool_id).primary_input_field
+            except Exception:  # noqa: BLE001 - 契约缺失跳过
+                _pf = ""
+            if _pf and isinstance(payload.get(_pf), list):
+                texts = payload[_pf]
         if isinstance(texts, list):
             items = []
             # 批量题目逐条映射:document_title 为列表时按下标对应各篇文献
@@ -1357,6 +1534,7 @@ class ToolIntegrationService:
                             "document_id": item.source.get("document_id") or item.input_id,
                             "text": item.text,
                             "title": item.source.get("title") or "",
+                            **({"_moves": item.source["_moves"]} if item.source.get("_moves") else {}),
                             "publication_date": item.source.get("publication_date"),
                             "authors": item.source.get("authors") or [],
                             "source": item.source.get("source") or "",
@@ -1435,13 +1613,17 @@ class ToolIntegrationService:
                 effective_params["citation_sentence_and_context"] = contexts_from_source
             elif context:
                 effective_params["citation_sentence_and_context"] = [context]
-            elif str(payload.get("input_type") or "") in {"file", "files"} and not effective_params.get("citation_sentence_and_context"):
+            elif str(payload.get("input_type") or "") in {"file", "files", "text", "texts"} \
+                    and not effective_params.get("citation_sentence_and_context"):
                 # 文件模式内置 PDF 完整解析链路：上传 PDF（路径透传延迟解析或直传文本）
                 # 已得全文 → 定位引用标记 → 按文献编号拆分引用句（含局部子片段），
                 # 自动填充 citation_sentence_and_context 后再执行识别；未发现引用标记时
                 # 不填充，由引擎走全文抽取兜底（无引用返回空结果而非参数错误）。
+                # 文本/批量文本模式同款自动派生（2026-11-10 测试用例 TC-223/248：
+                # 合法全文文本输入此前被 422 要求 citation_sentence_and_context——
+                # 该参数是内部派生字段，不该成为文本通道的必填入参）
                 document_text = str(_text or "").strip()
-                if not document_text:
+                if not document_text and str(payload.get("input_type") or "") in {"file", "files"}:
                     raise ValueError(
                         "文件解析失败，无法执行引用识别：未能从上传文件提取文本。"
                         "请上传含文本层的 PDF/DOCX/TXT 文件（扫描版请先转为文字版）。"
@@ -1906,8 +2088,9 @@ class ToolIntegrationService:
                        if isinstance(m, dict) and m.get("reference_index")}
         for ctx in contexts:
             nums = ctx.pop("_marker_nums", None) or []
-            ctx["citation_id"] = f"cite-{nums[0]}" if nums else "cite-0"
-            ctx["matched_reference"] = nums[0] in ref_indexes if ref_indexes else None
+            seq = ctx.pop("_card_index", None)
+            ctx["citation_id"] = f"cite-{nums[0]}" if nums else f"cite-{seq or 0}"
+            ctx["matched_reference"] = any(n in ref_indexes for n in nums) if ref_indexes else None
         payload["citation_sentence_and_context"] = contexts
 
     def _payload_error(self, contract: ToolContract, payload: Dict[str, Any]) -> Optional[str]:
@@ -1995,9 +2178,19 @@ class ToolIntegrationService:
             contexts = payload.get("citation_sentence_and_context")
             metadata = payload.get("citation_metadata")
             if payload.get("input_type") in {"text", "texts"}:
-                if not isinstance(contexts, list) or not contexts:
+                # 全文文本输入豁免必填校验（2026-11-10 测试用例 TC-223/248：文档
+                # 规定批量文本字段 scientific_document_full_text 直传全文即可，
+                # 引用句由 _semantic_request 从全文自动派生——必填校验只针对
+                # 手动逐条卡片输入（payload 里无任何全文字段时）
+                _has_full_text = any(
+                    str(payload.get(_fk) or "").strip()
+                    for _fk in ("scientific_document_full_text", "text", "abstract", "content")
+                    if isinstance(payload.get(_fk), str)
+                ) or isinstance(payload.get("scientific_document_full_text"), list) \
+                  or (isinstance(payload.get("texts"), list) and bool(payload.get("texts")))
+                if not _has_full_text and (not isinstance(contexts, list) or not contexts):
                     return "citation_sentence_and_context 为必填项；文本输入必须提供引用句及其上下文"
-                for index, item in enumerate(contexts):
+                for index, item in enumerate(contexts or []):
                     if not isinstance(item, dict) or not str(item.get("citation_sentence") or "").strip():
                         return f"第 {index + 1} 条引用数据缺少引用句文本"
                     if not str(item.get("previous_context") or "").strip() or not str(item.get("next_context") or "").strip():

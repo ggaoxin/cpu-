@@ -86,9 +86,8 @@ _PUBLICATION_DATE = re.compile(
 
 
 def _publication_date_from_text(text: str) -> str | None:
-    """Extract only a date with an explicit publication-context label."""
-    match = _PUBLICATION_DATE.search(str(text or "")[:4000])
-    return match.group(1) if match else None
+    """Deprecated: 发表时间不再从全文解析（2026-11-03 用户定稿），保留仅为兼容引用。"""
+    return None
 
 
 def _year_of(value: Any) -> int | None:
@@ -97,30 +96,30 @@ def _year_of(value: Any) -> int | None:
     return int(match.group(0)) if match else None
 
 
-def _trend_summary(years: list, series: list, rising: str | None,
-                  emerging: str | None, stable: str | None) -> str:
-    """趋势摘要：解析上升/新兴/稳定类簇并给出可读结论（供决策参考）。"""
+def _trend_summary(years: list, series: list) -> str:
+    """趋势汇总：一段自然语言描述（2026-11-03 用户定稿：不展示判定口径，
+    口径属内部规则；各命中簇归成一句话，整体连缀成段）。"""
     if not years:
         return ""
     span = f"{years[0]}–{years[-1]}" if len(years) > 1 else str(years[0])
-    count_of = {r["cluster_id"]: sum(r["yearly_counts"]) for r in series}
+    total = len(series)
+    by_label = {"emerging": [], "rising": [], "stable": []}
+    for row in series:
+        if row.get("trend") in by_label:
+            by_label[row["trend"]].append(row["cluster_id"])
 
-    def describe(cid: str | None, label: str, detail: str) -> str | None:
-        if not cid:
-            return None
-        n = count_of.get(cid, 0)
-        return f"{label}类簇 {cid}（{detail}，{n} 篇）"
-
-    parts = [
-        x for x in (
-            describe(rising, "上升", "近年增长最快"),
-            describe(emerging, "新兴", "新出现的主题方向"),
-            describe(stable, "稳定", "各年份持续产出"),
-        ) if x
-    ]
-    if not parts:
-        return f"{span} 年间各主题分布均衡，无明显上升或新兴趋势。"
-    return f"{span} 年间趋势：" + "；".join(parts) + "。"
+    fragments = []
+    if by_label["emerging"]:
+        fragments.append(f"识别出 {len(by_label['emerging'])} 个新兴类簇（{'、'.join(by_label['emerging'])}），均为近期新出现的主题方向")
+    if by_label["rising"]:
+        fragments.append(f"{len(by_label['rising'])} 个上升类簇（{'、'.join(by_label['rising'])}）近年产出明显加快")
+    if by_label["stable"]:
+        fragments.append(f"{len(by_label['stable'])} 个稳定类簇（{'、'.join(by_label['stable'])}）多年保持持续产出")
+    if not fragments:
+        return f"{span} 年间，各主题的时间分布较为零散，未呈现明显的新兴、上升或稳定趋势。"
+    labelled = sum(len(v) for v in by_label.values())
+    rest = f"其余 {total - labelled} 个类簇时间分布零散，未呈现明显趋势。" if total > labelled else ""
+    return f"{span} 年间，" + "，".join(fragments) + "。" + rest
 
 
 def _trend_analysis(documents: list[dict[str, Any]]) -> dict[str, Any]:
@@ -139,24 +138,59 @@ def _trend_analysis(documents: list[dict[str, Any]]) -> dict[str, Any]:
         "cluster_id": cluster_id,
         "yearly_counts": [counts[year].get(cluster_id, 0) for year in years],
     } for cluster_id in cluster_ids]
-    rising = emerging = stable = None
+    # 每簇独立趋势判定（2026-11-03 用户定稿：全部命中制，不限额）。
+    # 锚点 Y=语料最新年份；R=近三年产出(Y-2..Y)；P=前三年产出(Y-5..Y-3)；
+    # F=首现年；C=首现至 Y 间有产出年份的覆盖率
+    latest = years[-1]
+    year_index = {y: i for i, y in enumerate(years)}
+
+    def _classify(values: list[int]) -> str | None:
+        counts_by_year = {y: values[i] for y, i in year_index.items() if values[i] > 0}
+        if not counts_by_year:
+            return None
+        first_year = min(counts_by_year)
+        recent = sum(n for y, n in counts_by_year.items() if y >= latest - 2)
+        previous = sum(n for y, n in counts_by_year.items() if latest - 5 <= y <= latest - 3)
+        if first_year >= latest - 2:
+            return "emerging"
+        if recent >= max(2, 2 * previous):
+            return "rising"
+        span_years = latest - first_year + 1
+        covered = len(counts_by_year) / span_years
+        if span_years >= 5 and covered >= 0.5 and previous >= 1 and 0.5 <= recent / previous <= 2:
+            return "stable"
+        return None
+
+    trend_counts: dict[str, list[tuple[str, int]]] = {"emerging": [], "rising": [], "stable": []}
     for row in series:
-        values = row["yearly_counts"]
-        midpoint = max(1, len(values) // 2)
-        early, late = sum(values[:midpoint]), sum(values[midpoint:])
-        if emerging is None and early == 0 and late > 0:
-            emerging = row["cluster_id"]
-        elif rising is None and late > early:
-            rising = row["cluster_id"]
-        elif stable is None and late == early and late > 0:
-            stable = row["cluster_id"]
+        label = _classify(row["yearly_counts"])
+        if label:
+            row["trend"] = label
+            trend_counts[label].append((row["cluster_id"], sum(row["yearly_counts"])))
+        else:
+            row["trend"] = None
+
+    def _representative(key: str) -> str | None:
+        hits = trend_counts[key]
+        return max(hits, key=lambda x: (x[1], x[0]))[0] if hits else None
+
     return {
         "years": years,
         "series": series,
-        "rising_cluster_id": rising,
-        "emerging_cluster_id": emerging,
-        "stable_cluster_id": stable,
-        "summary": _trend_summary(years, series, rising, emerging, stable),
+        "trend_criteria": {
+            "anchor_year": latest,
+            "emerging": "首次出现于近三年（锚点年份-2 至今）",
+            "rising": "存在更早历史且近三年产出≥max(2, 前三年产出×2)",
+            "stable": "跨度≥5年、逐年覆盖≥50%且近/前三年产出比在0.5~2倍",
+        },
+        "emerging_cluster_ids": [cid for cid, _ in trend_counts["emerging"]],
+        "rising_cluster_ids": [cid for cid, _ in trend_counts["rising"]],
+        "stable_cluster_ids": [cid for cid, _ in trend_counts["stable"]],
+        # 单数字段保留为各类代表簇（命中中篇数最多），兼容旧消费方
+        "rising_cluster_id": _representative("rising"),
+        "emerging_cluster_id": _representative("emerging"),
+        "stable_cluster_id": _representative("stable"),
+        "summary": _trend_summary(years, series),
     }
 
 
@@ -189,7 +223,11 @@ def _input_documents(values: list[Any]) -> list[dict[str, Any] | str]:
                     "abstract": parsed.get("abstract") or "",
                     "keywords": value.get("keywords") or parsed.get("keywords") or [],
                     "full_text": full_text,
-                    "publication_date": value.get("publication_date") or _publication_date_from_text(full_text),
+                    # 发表时间只认用户上传的元数据（2026-11-03 用户定稿：不再
+                    # 从全文自动解析——自动抽取的日期可能取到引用文献/基金年度
+                    # 等噪声年份，趋势分析口径应完全由用户提供）
+                    "publication_date": value.get("publication_date"),
+                    **({"_moves": value["_moves"]} if value.get("_moves") else {}),
                 })
             else:
                 row = dict(value)
@@ -217,7 +255,9 @@ def _input_documents(values: list[Any]) -> list[dict[str, Any] | str]:
                 "abstract": parsed.get("abstract") or "",
                 "keywords": parsed.get("keywords") or [],
                 "full_text": full_text,
-                "publication_date": _publication_date_from_text(full_text),
+                # 纯路径直传分支同样不自动解析发表时间（与 dict 分支同口径，
+                # 用户经 document_metadata 提供才会参与趋势分析）
+                "publication_date": None,
             })
         else:
             # 纯字符串文献（API 直传 texts=["...", ...]，非 JSON 序列化 dict）：
@@ -439,17 +479,29 @@ def execute_deep_clustering(
         doc["technical"] = info if selected_axis == "technical" else {}
         doc["application"] = info if selected_axis == "application" else {}
 
-    document_assignments = [{
-        "document_id": doc["document_id"],
-        "title": doc["title"],
-        "publication_date": doc["published_at"],
-        "publication_year": doc["publication_year"],
-        "cluster_id": (doc["technical"] or doc["application"]).get("topic_id"),
-        "similarity_to_centroid": None,
-        "key_evidence": " ".join(
-            (moves[i]["研究方法"] if selected_axis == "technical"
-             else moves[i]["研究背景"] + moves[i]["研究目的"])[:2])[:300],
-    } for i, doc in enumerate(documents)]
+    document_assignments = []
+    for i, doc in enumerate(documents):
+        # 归类依据兜底链（2026-11-04 用户实测：评论/综述类文献语步提取常无
+        # "研究方法"句 → key_evidence 空串）：优先取轴对应语步，空则逐级
+        # 回退到其他语步类型，全空时取簇名
+        _m = moves[i] if i < len(moves) and isinstance(moves[i], dict) else {}
+        if selected_axis == "technical":
+            _ev = (_m.get("研究方法") or _m.get("研究目的") or _m.get("研究背景") or [])
+        else:
+            _ev = (_m.get("研究背景") or _m.get("研究目的") or _m.get("研究方法") or [])
+        if not _ev:
+            _cid = (doc.get("technical") or doc.get("application") or {}).get("topic_id") or ""
+            _cluster = next((c for c in clusters if c.get("cluster_id") == _cid), {})
+            _ev = [f"归入「{_cluster.get('topic_name') or _cid}」簇"]
+        document_assignments.append({
+            "document_id": doc["document_id"],
+            "title": doc["title"],
+            "publication_date": doc["published_at"],
+            "publication_year": doc["publication_year"],
+            "cluster_id": (doc["technical"] or doc["application"]).get("topic_id"),
+            "similarity_to_centroid": None,
+            "key_evidence": " ".join(str(x) for x in _ev[:2])[:300],
+        })
 
     output = {
         "documents": documents,
@@ -501,9 +553,11 @@ def execute_deep_clustering(
         # 性好（相同文献=1.0），且是"文档相似度"的忠实口径（聚类仍按语步轴执行，
         # 此处只做展示指标，不影响任何聚类决策）
         axis_texts = []
-        for i in range(len(papers)):
-            _t = str(papers[i].get("text") or "")[:2000] or str(papers[i].get("title") or f"DOC{i + 1}")
-            v = _np.asarray(encoder.encode([_t]))[0]
+        # 批量编码（2026-11-03 性能优化：此前逐篇单条 encode，CPU 上 m3 逐条往返
+        # 开销大；一次批量调用结果向量不变）
+        _texts = [str(papers[i].get("text") or "")[:2000] or str(papers[i].get("title") or f"DOC{i + 1}")
+                  for i in range(len(papers))]
+        for v in _np.asarray(encoder.encode(_texts)):
             axis_texts.append(v / max(float(_np.linalg.norm(v)), 1e-9))
         matrix = _np.asarray(axis_texts)
         centers = {}

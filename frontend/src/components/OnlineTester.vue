@@ -162,7 +162,6 @@ type UploadedFileItem = {
   parseError?: string
   // 引用工具：解析文本（/files/parse 对 citation 工具回传），供前端自动提取引用句卡片
   parsedText?: string
-  parsedYear?: string   // 解析抽取的发表年份（深度聚类元数据自动填充用）
   // 网络中断自动重试计数（2026-09-22 用户定稿：断网 10 秒窗口 × 3 次重试）
   netRetries?: number
 }
@@ -512,14 +511,11 @@ const selectedNerRecord = computed(() => nerHistoryOptions.value.find(item => it
 const previewLines = computed<string[]>(() => {
   // 2026-09-11 用户定稿：关系抽取输入=上游 NER 的语境片段/关联上下文
   // （通用实体识别的语境片段、科研/专业领域 NER 的关联上下文，即 entities[].context）。
-  // 每条片段独立一行（span 块级化），v-html 外文本插值 \n 不换行的老坑
+  // 每条片段独立一行（span 块级化），v-html 外文本插值 \n 不换行的老坑。
+  // 2026-11-04 用户定稿：全量逐行展示（容器本身 220px 限高滚动，不再截 5 条）
   const ctxs = selectedNerRecord.value?.contexts || []
   if (ctxs.length) {
-    const lines = ctxs.map((c: string, i: number) => `S${i + 1}: ${c}`)
-    if (ctxs.length > 5) {
-      return [...lines.slice(0, 5), `…共 ${ctxs.length} 条语境片段`]
-    }
-    return lines
+    return ctxs.map((c: string, i: number) => `S${i + 1}: ${c}`)
   }
   // 无语境片段的老记录回退 sentence；临时路径不展示
   const s = selectedNerRecord.value?.sentence || ''
@@ -973,7 +969,7 @@ async function loadRuntimeDatabaseOptions() {
         id: item.record_id, taskName: item.document_title || item.label,
         nerType: item.tool_id, documentId: item.document_id || '由原记录确定',
         sentenceId: item.sentence_id || '由原记录确定', sentence: item.sentence || '',
-        entities: item.entities || [], contexts: [...new Set((item.entities || []).map((e: any) => (e.context || '').trim()).filter(Boolean))], completedAt: item.created_at,
+        entities: item.entities || [], contexts: (item.contexts?.length ? item.contexts : [...new Set((item.entities || []).map((e: any) => (e.context || '').trim()).filter(Boolean))]), completedAt: item.created_at,
       }))
     : []
   selectedDictionaryId.value = savedDictionaryOptions.value[0]?.id || ''
@@ -1021,6 +1017,10 @@ watch(() => props.toolId, () => {
 
 watch(mode, (next, previous) => {
   if (next !== previous && (next === 'file' || next === 'batch')) uploadedFiles.splice(0)
+  // 输入方式切换后领域重新选择（2026-11-04 用户定稿）：domain-ner 的专业
+  // 领域回到"自动识别"默认——切换后旧领域残留会随请求静默带入，
+  // 用户以为按新输入自动判定，实际仍按旧领域执行
+  if (next !== previous && props.toolId === 'domain-ner') form.domain = '自动识别'
   // 切走即清空原输入方式的输入（2026-10-18 用户定稿，适用于全部功能点）：
   // 输入方式互切后旧输入残留，切回时内容还在，容易误以为已带入或误提交。
   // 文本类清正文/题目；文件类清已传文件（含预解析结果）；数据库选择类清选中项
@@ -1244,9 +1244,9 @@ async function processSelectedFiles(files: File[], multiple: boolean, reset?: ()
       size: file.size,
       type: file.name.split('.').pop()?.toUpperCase() || '文件',
       documentId: `DOC${String(uploadedFiles.length + 1).padStart(3, '0')}`,
-      // 题名默认取文件全名（含扩展名，如 xxx.pdf）：上传场景无需手填题名；
-      // 发表时间仍需用户填写（趋势分析维度），文献编号已自动生成
-      title: file.name,
+      // 题名：深度聚类初始为空（2026-11-09 用户定稿：解析到真实题名才填充，
+      // 文件名不算题名）；其余工具维持文件名兜底不变
+      title: props.toolId === 'deep-cluster' ? '' : file.name,
       authors: '',
       publicationDate: '',
       source: '',
@@ -1434,18 +1434,16 @@ function uploadAndParse(item: UploadedFileItem, onDone: () => void) {
           item.parsedChars = row.char_count
           item.parsedTitle = row.parsed_title || ''
           item.parsedText = typeof row.text === 'string' ? row.text : ''
-          item.parsedYear = typeof row.parsed_year === 'string' ? row.parsed_year : ''
           // 自动题名：解析出的论文题名覆盖文件名兜底值（用户可再改）
           if (item.parsedTitle && (!item.title || item.title === item.name)) {
             item.title = item.parsedTitle
           }
           item.parseState = 'done'
-          // 深度聚类（2026-10-19 用户定稿）：文献元数据自动解析——编号按序自动
-          // 生成、发表年份从解析文本头部正则抽取（题名此前已自动覆盖），用户
-          // 无需手填；字段保留可编辑用于纠偏
+          // 深度聚类：文献编号按序自动生成；发表时间不再自动抽取（2026-11-03
+          // 用户定稿：全文/解析文本抽到的年份可能是引用文献或基金年度等噪声，
+          // 发表时间只认用户自己填写），题名自动覆盖保留
           if (props.toolId === 'deep-cluster') {
             if (!item.documentId) item.documentId = `DOC${String(uploadedFiles.indexOf(item) + 1).padStart(3, '0')}`
-            if (!item.publicationDate && item.parsedYear) item.publicationDate = item.parsedYear
           }
           // 引用工具单文件（2026-10-18 用户定稿）：解析完成即自动提取引用句
           // 卡片（无需用户点按钮、不展示文献全文），卡片可核对修改后提交
@@ -1911,7 +1909,10 @@ async function run() {
     const message = error instanceof ApiRequestError
       ? error.message
       : error instanceof Error ? error.message : '接口请求失败，请检查 FastAPI 服务和网络连接。'
-    requestError.value = `在线测试失败：${message}`
+    // 顶部小弹窗呈现（2026-11-07 用户定稿）：与"网络中断"同款 toast 样式，
+    // 不进响应结果面板——面板保持"等待测试执行..."占位，可直接重试
+    showToast(`在线测试失败：${message}`)
+    requestError.value = ''
   } finally {
     running.value = false
     runProgress.value = null
@@ -2560,7 +2561,7 @@ function downloadResult() {
                 </div>
                 <div v-if="selectedClusterTask" class="cluster-phrase-preview">
                   <div class="cluster-phrase-preview-title"><b>类簇短语预览</b><span>数据库将返回完整的类簇短语集合</span></div>
-                  <div v-for="item in selectedClusterTask.phraseSets" :key="item.clusterId" class="cluster-phrase-preview-row"><strong>{{ item.clusterId }}</strong><span v-for="phrase in item.phrases" :key="phrase">{{ phrase }}</span></div>
+                  <div v-for="item in selectedClusterTask.phraseSets" :key="item.clusterId" class="cluster-phrase-preview-row"><strong>{{ item.clusterId }}</strong><div class="cluster-phrase-list"><span v-for="phrase in item.phrases" :key="phrase">{{ phrase }}</span></div></div>
                   <p v-if="selectedClusterTask.clusterCount > selectedClusterTask.phraseSets.length">另有 {{ selectedClusterTask.clusterCount - selectedClusterTask.phraseSets.length }} 个类簇，运行时从数据库完整读取。</p>
                 </div>
                 <div class="info-banner">用户选择的是深度聚类任务；后端根据任务编号读取类簇短语集合，再将该集合提交给标签生成算法。</div>
@@ -2605,7 +2606,7 @@ function downloadResult() {
           </template>
 
           <template v-else-if="toolId === 'cluster-label' && mode === 'batch-text'">
-            <div class="settings-card"><div class="settings-title"><b>可选标签生成参数</b><span>阈值默认自动：不做差异化优化、以模型生成结果为准；调至数值档（0-1）时低于阈值的标签将被强制优化到达标</span></div><div class="three-column"><div class="field"><label><span class="label-main">标签长度限制</span></label><input v-model="labelLengthLimit" class="input" type="number" min="1" /></div><div class="field"><label><span class="label-main">语言类型</span></label><AppSelect v-model="labelLanguageType" :options="labelLanguageTypeOptions" /></div><div class="field"><label><span class="label-main">差异度阈值</span></label><div class="numeric-stepper"><input :value="form.threshold === 'auto' ? '自动确定' : String(form.threshold)" class="input numeric-stepper-input" type="text" inputmode="none" readonly aria-label="差异度阈值" /><span class="numeric-stepper-controls"><button type="button" aria-label="增加差异度阈值" title="增加（从自动确定进入 0；1 时到顶）" :disabled="form.threshold === THRESHOLD_LADDER[THRESHOLD_LADDER.length - 1]" @click="adjustThreshold(1)">▲</button><button type="button" aria-label="减小差异度阈值" title="减小（0 时退回自动确定）" :disabled="form.threshold === 'auto'" @click="adjustThreshold(-1)">▼</button></span></div></div></div></div>
+            <div class="settings-card"><div class="settings-title"><b>可选标签生成参数</b><span>用户可选</span></div><div class="three-column"><div class="field"><label><span class="label-main">标签长度限制</span></label><input v-model="labelLengthLimit" class="input" type="number" min="1" /></div><div class="field"><label><span class="label-main">语言类型</span></label><AppSelect v-model="labelLanguageType" :options="labelLanguageTypeOptions" /></div><div class="field"><label><span class="label-main">差异度阈值</span></label><div class="numeric-stepper"><input :value="form.threshold === 'auto' ? '自动确定' : String(form.threshold)" class="input numeric-stepper-input" type="text" inputmode="none" readonly aria-label="差异度阈值" /><span class="numeric-stepper-controls"><button type="button" aria-label="增加差异度阈值" title="增加（从自动确定进入 0；1 时到顶）" :disabled="form.threshold === THRESHOLD_LADDER[THRESHOLD_LADDER.length - 1]" @click="adjustThreshold(1)">▲</button><button type="button" aria-label="减小差异度阈值" title="减小（0 时退回自动确定）" :disabled="form.threshold === 'auto'" @click="adjustThreshold(-1)">▼</button></span></div></div></div></div>
           </template>
 
           <template v-else-if="toolId === 'structured-review' && mode === 'batch-text'">
@@ -2733,7 +2734,7 @@ function downloadResult() {
                     <div class="two-column deep-cluster-metadata-grid">
                       <div class="field"><label><span class="label-main">文献编号</span><small>自动</small></label><input v-model="item.documentId" class="input" placeholder="解析后自动生成（DOC001）" /></div>
                       <div class="field"><label><span class="label-main">发表时间</span><small>可选</small></label><YearPicker v-model="item.publicationDate" /></div>
-                      <div class="field"><label><span class="label-main">题名</span><small>自动解析</small></label><input v-model="item.title" class="input" maxlength="300" placeholder="解析后自动填充" /><small v-if="item.parsedTitle" class="char-count-v755">已自动解析</small></div>
+                      <div class="field"><label><span class="label-main">题名</span><small>自动解析</small></label><input v-model="item.title" class="input" maxlength="300" placeholder="解析后自动填充" /></div>
                       <div class="field"><label><span class="label-main">作者</span><small>可选</small></label><input v-model="item.authors" class="input" placeholder="多人使用逗号分隔" /></div>
                       <div class="field"><label><span class="label-main">文献来源</span><small>可选</small></label><input v-model="item.source" class="input" placeholder="期刊、会议、报告或其他来源" /></div>
                       <div class="field"><label><span class="label-main">关键词</span><small>可选</small></label><input v-model="item.keywords" class="input" placeholder="多个关键词使用逗号分隔" /></div>

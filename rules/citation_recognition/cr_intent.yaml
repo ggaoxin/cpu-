@@ -8,8 +8,16 @@ system_prompt: |
   你是学术引用意图分析专家。对给定的引用句，判定作者引用该文献的目的。
   引用意图仅三类：
   - 用于背景介绍：铺垫领域现状、综述前人工作，如"Smith等(2020)首次提出X，为后续研究奠定基础"
-  - 用于引入研究方法：借用方法/工具/模型，如"本文采用Smith等(2020)提出的X方法"
+  - 用于引入研究方法：借用方法/工具/模型/技术方案，如"本文采用Smith等(2020)提出的X方法"
   - 用于结果比较：与本文结果对比，如"与Wang等(2022)的结果相比，本文方法提升了5%"
+  判定要领（区分度要求，禁止把所有引用都归入背景介绍）：
+  ① 看被引内容在本文中的角色，不看引用是否出现在引言：句子说"受启发/借鉴/基于/采用/
+  沿用/参考[引用]的（方法/思想/方案）"或引用支撑本文正在使用的具体技术 → 用于引入研究方法，
+  即使句中也有背景性表述；"Smith等证实了A。受此启发，我们设计了B"这类"先综述再启发本文设计"
+  的句子，落点是本文的设计依据 → 用于引入研究方法，不是背景介绍。
+  ② 句子纯粹陈述他人做了什么/领域现状/存在什么问题，与本文采用的技术无支撑关系 → 用于背景介绍。
+  ③ 句子出现对比/优于/提升/一致/差异等与本文结果的参照关系 → 用于结果比较。
+  ④ 拿不准时给 0.55-0.7 的置信度，不要为了省事全标背景介绍。
   只输出JSON：{"data":{"results":[{"index":0,"intent":"用于背景介绍|用于引入研究方法|用于结果比较","confidence":0.9}]}}（index=输入条目编号，不要复述原句）
 
 principles: |
@@ -56,7 +64,10 @@ pattern_rules:
     necessary_conditions:
       - kind: keyword
         any_of: ["采用", "基于", "使用", "借鉴", "沿用", "引入.*方法", "引入.*模型", "利用", "借助",
-                 "\\busing\\b", "\\buse[sd]?\\b", "\\bbased on\\b", "\\badopt\\w*\\b", "\\bemploy\\w*\\b",
+                 "\\busing\\b", "\\buse[sd]?\\b", "\\bwe (?:use[ds]?|utilize[ds]?)\\b", "\\bbased on\\b", "\\badopt\\w*\\b", "\\bemploy\\w*\\b",
+                 "\\b(?:was|were|is|are) (?:calculated|measured|assessed|determined|quantified|analy[sz]ed|performed)\\b",
+                 "\\b(?:measured|assessed|determined|calculated|analy[sz]ed|performed|quantified|amplified) using\\b",
+                 "\\bas (?:described|reported|described previously) by\\b", "\\bfollowing\\s+(?:the\\s+)?[A-Z][a-z]+(?:\\s+et\\s+al\\.?)?",
                  "\\bleverag\\w+\\b", "\\bby means of\\b", "\\bmake(?:s)? use of\\b", "\\bdraw(?:n)? on\\b",
                  "\\bborrow\\w* from\\b", "\\bfollow\\w* (?:the|their|his|her) (?:approach|method|framework|work)\\b",
                  "\\badapted from\\b", "\\binspired by\\b"]
@@ -80,6 +91,9 @@ pattern_rules:
       - kind: keyword
         any_of: ["相比", "与.*相比", "对比", "优于", "提升.*%", "高于", "低于", "超过", "而.*提升", "相对于",
                  "\\bthan\\b", "\\bcompared\\b", "\\bin contrast\\b", "\\bin comparison\\b",
+                 "\\b(?:our|these|those|the) (?:results|findings)\\b", "\\bsimilar (?:results|findings|to)\\b",
+                 "\\b(?:in )?agreement with\\b", "\\b(?:are|is|was|were) consistent with\\b",
+                 "\\bcontrary to\\b", "\\bprevious (?:findings|results)\\b", "\\bthe findings\\b",
                  "\\boutperform\\w*\\b", "\\bsurpass\\w*\\b", "\\bfaster\\b", "\\bslower\\b",
                  "\\bhigher\\b", "\\blower\\b", "\\bimprovement of\\b", "\\breduce[sd]? by\\b"]
     stats: {}
@@ -100,6 +114,9 @@ pattern_rules:
                  "\\bin recent (?:years|decades)\\b", "\\bfirst (?:proposed|introduced|presented)\\b",
                  "\\bpropos(?:e|es|ed)\\b", "\\bintroduc\\w+\\b", "\\bpioneer\\w*\\b", "\\bsurvey\\b", "\\breview\\b",
                  "\\bearlier (?:work|studies|methods)\\b", "\\bprevious\\w* (?:work|studies|research|efforts)\\b",
+                 "\\b(?:has|have) been (?:shown|reported|demonstrated|observed|suggested|proposed)\\b",
+                 "\\bit is (?:known|well known|established)\\b", "\\bpreviously (?:shown|reported|demonstrated)\\b",
+                 "\\bwidely (?:used|known|reported)\\b",
                  "\\bprior (?:work|studies|art)\\b", "\\bexisting\\b", "\\bhas (?:attracted|received)\\b"]
     exclusion_conditions:
       - kind: keyword

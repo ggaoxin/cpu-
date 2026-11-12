@@ -153,7 +153,12 @@ ABSTRACT_MOVE_TOOLS = {"zh-abstract-move", "en-abstract-move"}
 # 走 PyMuPDF light（毫秒级全文，含双栏分栏+断词重连），其余工具全走 MinerU
 # 基金语步改回 MinerU（2026-09-09 用户确认：需要 ## 章节标题锚定研究目标/
 # 技术方案/预期成果，MinerU md 的结构化标题远优于 PyMuPDF 的正则猜测）
-PYMUPDF_TOOLS = {"definition-detect", "deep-cluster", "structured-review"}
+PYMUPDF_TOOLS = {"definition-detect", "deep-cluster", "structured-review",
+                 # NER/关系文件通道改 PyMuPDF light（2026-11-10 测试用例 TC-329/334：
+                 # 此前走全页 mineru（分钟级），甲方网关 60s 超时返回 502 nginx HTML、
+                 # 文件通道不可用；NER/关系引擎只消费纯文本不依赖 md 结构，light
+                 # 的双栏分栏读取质量足够）
+                 "general-ner", "research-ner", "domain-ner", "relation-extract"}
 # 摘要语步只需摘要文本（期刊首页、学位论文摘要最迟到第7页），限定 mineru 只解析
 # 前 8 页（0-indexed 闭区间 end_page_id=7），vllm 计算量随页数大降而 abstract 仍完整
 # （含无标题摘要——靠末端 LLM 从前若干页 md 语义提取，实测 38.pdf 限8页=全文1301字）。
@@ -220,7 +225,10 @@ async def _llm_title_abstract_from_text(text: str) -> tuple[str, str]:
     用户定稿：乱格式粘贴文本无 # 标题/无"摘要："标记时规则无能为力，LLM 语义
     定位天然稳健）。输出限长防跑偏：title≤200 字、abstract≤6000 字。"""
     head = text[:8000]
-    if len(head.strip()) < 200:
+    # 门槛 200→50（2026-11-10 测试用例 TC-023：题名+短摘要的合法文献文本可
+    # 不足 200 字，此前直接判"无结构"返回空 → 触发无摘要拦截；与
+    # _llm_judge_title_abstract 的 <50 口径对齐，50-200 字文本交 LLM 判定
+    if len(head.strip()) < 50:
         return "", ""
     try:
         from infrastructure.llm.glm_client import glm_client
@@ -283,6 +291,11 @@ async def _llm_judge_title_abstract(text: str, cand_title: str, cand_abstract: s
     # 会放过约 200 字的短全文（标题+摘要+关键词），期刊页眉误命中就无人兜底了
     if len(head.strip()) < 50:
         return cand_title, cand_abstract
+    # 短文本且以明确结构标记开头（整文就是一条摘要，如用户把摘要存成 .txt 上传）：
+    # 规则提取结果无歧义，跳过 LLM 判定省一次调用（离线/测试环境也走得通）
+    if (cand_abstract and len(head) <= 600
+            and re.match(r"^(?:摘要|Abstract|ABSTRACT)\s*[:：]", text.strip(), re.I)):
+        return cand_title, cand_abstract
     if not cand_title and not cand_abstract:
         return await _llm_title_abstract_from_text(text)
     cand_block = (
@@ -308,14 +321,17 @@ async def _llm_judge_title_abstract(text: str, cand_title: str, cand_abstract: s
         final_title = cand_title if (title_ok and cand_title) else str(out.get("title") or "").strip()[:200]
         final_abstract = cand_abstract if (abstract_ok and cand_abstract) else str(out.get("abstract") or "").strip()[:6000]
         # 防幻觉硬校验（LLM 重提的值）：标题须在原文出现（空白不敏感），
-        # 摘要须是原文子串（空白不敏感）——不通过则退回候选值
+        # 摘要须是原文子串（空白不敏感）——不通过则退回候选值。
+        # 大小写敏感（2026-11-10 测试用例 TC-043：casefold 校验会放行 LLM 改动
+        # 大小的"摘录"——"This study investigates"被改写为"This Study investigates"
+        # 造成数据保真缺陷；空白折叠保留，大小写必须逐字一致）
         import re as _re_k
-        _norm = _re_k.sub(r"\s+", "", text[:20000].casefold())
+        _norm = _re_k.sub(r"\s+", "", text[:20000])
         if final_title and not cand_title == final_title:
-            if _re_k.sub(r"\s+", "", final_title.casefold()) not in _norm:
+            if _re_k.sub(r"\s+", "", final_title) not in _norm:
                 final_title = cand_title
         if final_abstract and final_abstract != cand_abstract:
-            if _re_k.sub(r"\s+", "", final_abstract.casefold())[:2000] not in _norm:
+            if _re_k.sub(r"\s+", "", final_abstract)[:2000] not in _norm:
                 final_abstract = cand_abstract
         return final_title, final_abstract
     except Exception:  # noqa: BLE001 - LLM 判定失败退回规则结果
@@ -358,8 +374,39 @@ async def _plain_abstract_title(text: str) -> tuple[str, str]:
     # ② LLM 判定+兜底：候选交 LLM 判真伪（规则误命中由此兜住）；
     #    无候选（无标记纯摘要/乱格式）时退化为纯 LLM 逐字提取
     title, abstract = await _llm_judge_title_abstract(text, title, abstract)
-    # ③ 硬兜底：规则与 LLM 都未命中（正文片段/乱文本）截前 2000 字保证工具可跑
-    return _clean_extracted_abstract(abstract or text[:2000]), _clean_extracted_title(title)
+    # ③ 规则与 LLM 都未命中 → 确定性兜底：题名+摘要纯文本（无标记）格式。
+    #    该格式（测试用例 TC-017/023/048 常用形态：首行题名 + 后续摘要正文）
+    #    LLM 判定存在抖动（同文件时而提出摘要时而空 → 单/批量接口表现不一致），
+    #    确定性拆分：题名 = 首个题名样行，摘要 = 其后正文 ≥50 字。仍无摘要才
+    #    返回空串（引擎层报"未检测到摘要"——无摘要文献的标题+引言整篇不伪造）
+    if not str(abstract or "").strip():
+        try:
+            from application.service.semantic_service import SemanticApplicationService as _Svc
+            _t = _Svc._extract_paper_title(text[:8000])
+        except Exception:  # noqa: BLE001
+            _t = ""
+        if _t and 4 <= len(_t) <= 200:
+            _t_flat = re.sub(r"\s+", "", _t)
+            # 按行定位题名行，摘要 = 其后原文（保留空白——en 词距不破坏）
+            for _ln in text.splitlines()[:30]:
+                _ln_s = _ln.strip()
+                if _ln_s and re.sub(r"\s+", "", _ln_s) == _t_flat:
+                    _pos = text.find(_ln)
+                    _rest = text[_pos + len(_ln):].strip() if _pos >= 0 else ""
+                    if len(_rest) >= 50:
+                        abstract, title = _rest, _ln_s
+                    break
+    # 题名空但摘要非空时用确定性提取器兜底（2026-11-10 测试用例 TC-023：LLM
+    # 对"题名行+短摘要"常判 title 为空——提取器在原文上回溯题名行更稳）
+    if abstract and not str(title or "").strip():
+        try:
+            from application.service.semantic_service import SemanticApplicationService as _Svc
+            _t = _Svc._extract_paper_title(text[:8000])
+        except Exception:  # noqa: BLE001
+            _t = ""
+        if _t and 4 <= len(_t) <= 200:
+            title = _t
+    return _clean_extracted_abstract(abstract), _clean_extracted_title(title)
 
 
 async def _abstract_text_from_plain(tmp_path: str, filename: str) -> tuple[str, str]:
@@ -494,9 +541,10 @@ async def _abstract_text(processor, tmp_path: str, content: bytes | None = None,
     LLM 兜底，毫秒级正则，无 :8899）；扫描件/封面无摘要/低置信时回退 mineru
     process_pdf 保质量。full 模式直接走 mineru。返回 (abstract, title)。
 
+    无摘要文献返回空 abstract（2026-11-07 定稿：不整篇伪造——由引擎层报
+    "未检测到摘要"业务错误，批量场景只错该篇）。
     非 PDF 格式（.txt/.docx/.md 等）不走 PDF 管线（实测 pdfplumber 直接崩溃）：
-    先 extract_bytes 抽纯文本，短文（≤2000 字，通常就是摘要本身）整文作摘要，
-    长文（全文粘贴）用 DocumentParser.parse_text 做摘要/标题结构化提取。
+    extract_bytes 抽纯文本后走 _plain_abstract_title（规则结构切 + LLM 判定）。
     paper_abstract_extractor 只提 abstract 不提 title；light 命中时 title 留空，
     前端按文件名展示规则（record.file_name 优先）显示文件名。content 参数保留兼容
     但不再使用（paper_abstract_extractor 从 tmp_path 路径读 PDF）。"""
@@ -516,21 +564,44 @@ async def _abstract_text(processor, tmp_path: str, content: bytes | None = None,
             abstract, title = await asyncio.to_thread(_extract_abstract_via_pymupdf, tmp_path)
     if not abstract:  # full / light 抽空（扫描/封面无摘要/低置信）→ mineru 兜底
         doc = await asyncio.to_thread(processor.process_pdf, tmp_path, end_page_id=ABSTRACT_MOVE_END_PAGE)
-        abstract = (doc.get("abstract") or "").strip() or (doc.get("full_text") or "").strip()
+        abstract = (doc.get("abstract") or "").strip()
         title = (doc.get("title") or "").strip()
+        if not abstract:
+            # mineru 结构化也无摘要：全文头部交 LLM 判定兜最后一次（版式特殊的
+            # 真摘要由此救回，逐字校验防编造）；仍无 → 返回空串，由引擎层报
+            # "未检测到摘要"业务错误。不再回退 full_text 整篇——无摘要文献的
+            # 标题+引言被整篇当摘要识别，章节标题都会被标成语步
+            # （2026-11-07 article.docx 用户实测）
+            _ft = (doc.get("full_text") or "").strip()
+            if _ft:
+                title, abstract = await _llm_judge_title_abstract(_ft[:8000], title, "")
     return abstract, title
+
+
+def _no_abstract_message(names: List[str]) -> str:
+    """无摘要文献的业务报错文案（2026-11-07 用户定稿：提交时整单弹窗点名文件）。"""
+    return (
+        f"未在文件「{'、'.join(names)}」中检测到摘要（Abstract/摘要段），"
+        "无法进行摘要语步识别；请确认文档包含摘要，或改用文本输入直接粘贴摘要")
 
 
 async def _extract_abstract_only(
     uploads: List[StarletteUploadFile],
     max_size_mb: int,
+    on_missing: str = "raise",
 ) -> List[Dict[str, str]]:
     """摘要语步识别专用提取：PDF → 四层融合解析 → 只取纯摘要（页数预算并发）。
 
     与 ``extract_uploads`` 抽全文不同，这里用 ``DocumentProcessor.process_pdf``
     做结构化解析（MinerU content_list + pdfplumber 兜底 + 正则 + LLM 校验），
     只把摘要文本塞进 ``text``，标题/关键词/正文全部过滤——符合摘要语步
-    只需标注摘要内句子的语义。摘要缺失时回退全文，避免空输入。
+    只需标注摘要内句子的语义。
+
+    无摘要文献（2026-11-07 article.docx 实测定稿，不整篇伪造语步）：
+    - on_missing="raise"（在线测试直传提交路径）：抛 ValueError → 422 弹窗
+      点名无摘要文件，整单拦截；
+    - on_missing="empty"（/files/parse 上传解析路径）：text 存空串，由提交
+      侧统一拦截（解析阶段不报错，避免上传 20 篇中 1 篇无摘要就全批失败）。
 
     多文件并发受 PageBudgetPool 调度（小文件高并发、大文件串行）。
     """
@@ -557,6 +628,8 @@ async def _extract_abstract_only(
                 tmp_path = tmp.name
             try:
                 abstract, title = await _abstract_text(processor, tmp_path, content, upload.filename or "")
+                if not abstract.strip() and on_missing == "raise":
+                    raise ValueError(_no_abstract_message([upload.filename or "未命名"]))
                 results.append({
                     "file_name": upload.filename or "upload.pdf",
                     "media_type": upload.content_type or "application/pdf",
@@ -602,7 +675,13 @@ async def _extract_abstract_only(
             except OSError: pass
             await asyncio.to_thread(pool.release, pages)
 
-    return await asyncio.gather(*[process_one(*i) for i in items])
+    extracted = await asyncio.gather(*[process_one(*i) for i in items])
+    if on_missing == "raise":
+        _no_abs = [str(r.get("file_name") or "未命名") for r in extracted
+                   if not str(r.get("text") or "").strip()]
+        if _no_abs:
+            raise ValueError(_no_abstract_message(_no_abs))
+    return extracted
 
 
 async def _parse_metadata_upload(upload: StarletteUploadFile) -> Any:
@@ -651,6 +730,20 @@ def _can_decode(content: bytes, encoding: str) -> bool:
         return True
     except UnicodeDecodeError:
         return False
+
+
+_DIGIT_TOKEN_RE = re.compile(r"\d+(?:\.\d+)?")
+
+
+def _md_abstract_lost_digits(md_abstract: str, py_abstract: str) -> bool:
+    """mineru 摘要数字完整性守卫（2026-11-07）：md 摘要缺失 PyMuPDF 文本层
+    已有的数字 token 即判定丢失（mineru 对个别字体的数字识别会整段丢失，
+    表现为"设计3 组"→"设计 组"、"80.8%～92.3%"消失）。"""
+    if not md_abstract or not py_abstract:
+        return False
+    md_digits = set(_DIGIT_TOKEN_RE.findall(md_abstract))
+    py_digits = set(_DIGIT_TOKEN_RE.findall(py_abstract))
+    return bool(py_digits - md_digits)
 
 
 async def _store_uploaded_resource(
@@ -965,7 +1058,11 @@ def _vue_public_response(tool_id: str, internal: Dict[str, Any], input_type: str
             })
         return {
             "code": 0,
-            "message": "success" if not task_data.get("failed_count") else "partial_success",
+            # 0 成功全失败时 message=failed（2026-11-07：全失败批量曾显示
+            # partial_success，与 success_count=0 矛盾）
+            "message": ("success" if not task_data.get("failed_count")
+                        else "failed" if not task_data.get("success_count")
+                        else "partial_success"),
             "data": {
                 "batch_id": task_data.get("task_id"),
                 "input_type": input_type,
@@ -1254,7 +1351,9 @@ async def _extract_abstract_fast(
             data = raw_by_name.get(fb.filename or "upload.pdf", b"")
             return _UF(file=_io.BytesIO(data), filename=fb.filename, headers=fb.headers)
         rebuilt = [await _rebuild(fb) for fb in failed]
-        slow = await _extract_abstract_only(rebuilt, max_size_mb=limit_mb)
+        # on_missing="empty"（2026-11-07）：/files/parse 上传路径——无摘要存空串，
+        # 由提交侧统一拦截弹窗（解析阶段不整批报错）
+        slow = await _extract_abstract_only(rebuilt, max_size_mb=limit_mb, on_missing="empty")
         out.extend(slow)
     return out
 
@@ -1263,48 +1362,12 @@ def _repair_glued_english(md: str, pdf_path: str) -> str:
     """MinerU 断词粘连修复（2026-10-19 用户实测：结构化综述关键句段
     "areoftenabletoemploy…" 单词贴块；综述/聚类/NER 等全链路读的是 mineru 文本）。
 
-    根因：mineru 合并 PDF 断行时丢词间空格，产出 "are often able to"→
-    "areoftenableto" 的全小写粘连串——无词典不可靠拆分。确定性修复：PyMuPDF
-    原始提取（实测无粘连）按去空白索引对位——粘连串在 PyMuPDF 原文中找到同一
-    字母序列后，取原文的带空格版本替换。找不到则保持原样（不猜测）。
+    2026-11-05 实现移至 mineru_reader.repair_glued_english——pdfplumber 兜底
+    同源粘连（MinerU 不可用时综述等强结构工具降级 pdfplumber，实测 ICLR 2026
+    论文集丢英文词间空格），两处共用对位修复；本包装保留旧调用点签名。
     """
-    import re as _re
-    _GLUE = _re.compile(r"[a-z]{18,}")
-    glue_runs = _GLUE.findall(md)
-    if not glue_runs:
-        return md
-    try:
-        import fitz as _fitz
-        doc = _fitz.open(pdf_path)
-        raw = "".join(page.get_text() for page in doc)
-        doc.close()
-    except Exception:  # noqa: BLE001 - PyMuPDF 读取失败则不修
-        return md
-    if not raw.strip():
-        return md
-    stripped = _re.sub(r"\s+", "", raw)
-    # 去空白索引 → 原文索引映射
-    index_map: List[int] = []
-    for _i, _ch in enumerate(raw):
-        if not _ch.isspace():
-            index_map.append(_i)
-    def _spaced(needle: str) -> Optional[str]:
-        flat = _re.sub(r"\s+", "", needle)
-        pos = stripped.find(flat)
-        if pos < 0:
-            return None
-        # 扩一位验证边界（避免子串误配）：取原文区间并折叠空白对比
-        s_orig, e_orig = index_map[pos], index_map[pos + len(flat) - 1] + 1
-        candidate = raw[s_orig:e_orig]
-        if _re.sub(r"\s+", "", candidate) != flat:
-            return None
-        return candidate
-    repaired = md
-    for run in set(glue_runs):
-        fixed = _spaced(run)
-        if fixed and fixed != run and " " in fixed:
-            repaired = repaired.replace(run, fixed)
-    return repaired
+    from infrastructure.document_parser.mineru_reader import repair_glued_english
+    return repair_glued_english(md, pdf_path)
 
 
 def _mineru_parse_one(content: bytes, filename: str, end_page: Optional[int]) -> Optional[Dict[str, str]]:
@@ -1430,6 +1493,10 @@ async def parse_files(
         return JSONResponse(status_code=422, content={
             "code": 42201, "message": f"批量文件数量不能超过 {settings.MAX_BATCH_FILES} 个（错误码 42201），本次共 {len(uploads)} 个"})
     effective_tool = str(tool_id or "").strip()
+    # query string 补读（2026-11-04：Form 参数不走 query string，前端以
+    # ?tool_id=xxx 传参 → effective_tool 为空 → 语步前移等工具分支不执行）
+    if not effective_tool:
+        effective_tool = str(request.query_params.get("tool_id") or "").strip()
     CITATION_TOOLS = {"citation-intent", "citation-sentiment"}
     is_abstract_tool = effective_tool in ABSTRACT_MOVE_TOOLS
     # 摘要依赖型工具统一限前 8 页（2026-09-09）：摘要语步/分类×3/RQ/关键词×2 的
@@ -1482,6 +1549,23 @@ async def parse_files(
                     except Exception:  # noqa: BLE001
                         pass
                 if len(abstract) >= 50:
+                    # 数字完整性守卫（2026-11-07 用户实测 ResNet 混凝土篇）：mineru
+                    # 对摘要区个别字体的数字会整段识别丢失（"设计3 组"→"设计 组"、
+                    # "80.8%～92.3%"消失，同篇正文其他位置的同数字却正常），而
+                    # PyMuPDF 文本层完好。md 摘要缺失文本层已有的数字 token 时
+                    # 弃用 md 版，换用 PyMuPDF 摘要（毫秒级探针，与引用标记门禁
+                    # 同款思路：mineru 静默残缺由文本层探针兜住）
+                    try:
+                        from infrastructure.document_parser.upload_reader import _pymupdf_abstract as _pya
+                        from infrastructure.document_parser.document_parser import extract_abstract_text as _eat
+                        _py_head = await asyncio.to_thread(_pya, content)
+                        _py_abs = _eat(_py_head or "", "zh_paper") if _py_head else ""
+                    except Exception:  # noqa: BLE001
+                        _py_abs = ""
+                    if (_py_abs and len(_py_abs) >= 50
+                            and _md_abstract_lost_digits(abstract, _py_abs)):
+                        logger.warning("mineru 摘要丢数字（%s），换用 PyMuPDF 文本层摘要", name)
+                        abstract = _py_abs
                     parsed_pairs.append({"file_name": name, "media_type": pair["media_type"],
                                          "text": abstract, "title": title})
                 else:
@@ -1566,8 +1650,10 @@ async def parse_files(
                     for _p in _pairs:
                         if _p.get("text"):
                             _ab, _ti = await _plain_abstract_title(str(_p["text"]))
-                            if _ab:
-                                _p["text"] = _ab
+                            # 无摘要 → 存空串（2026-11-07）：此前空结果保留全量全文，
+                            # 提交侧 ≤2000 字直通引擎整篇伪造语步；空串由提交侧
+                            # 统一拦截弹窗点名文件
+                            _p["text"] = _ab or ""
                             if _ti:
                                 _p["title"] = _ti
                 parsed_pairs.extend(_pairs)
@@ -1576,11 +1662,25 @@ async def parse_files(
     finally:
         for upload in uploads:
             await upload.close()
+    # 深度聚类语步前移（2026-11-04 甲方响应时间优化）：解析阶段顺带提取
+    # 语步（每篇 1-2 次 LLM 调用，与 PDF 解析同属上传动作，用户无感知），
+    # 提交时直接取用跳过 30+ 秒的 extract_moves_batch。语步提取与聚类参数
+    # 无关（维度/算法/簇数都不影响），可安全前移复用
+    if effective_tool == "deep-cluster" and parsed_pairs:
+        from infrastructure.clustering.move_aligned import extract_moves as _em
+        from infrastructure.llm.glm_client import glm_client as _glm_c
+        from concurrent.futures import ThreadPoolExecutor as _TPE
+        with _TPE(max_workers=min(12, len(parsed_pairs))) as _pool:
+            _pre_moves = list(_pool.map(
+                lambda _p: _em({"title": _p.get("title", ""), "full_text": _p.get("text", "")}, _glm_c),
+                parsed_pairs))
+        for _p, _m in zip(parsed_pairs, _pre_moves):
+            _p["_moves"] = _m
+
     from infrastructure.document_parser import parse_store
     results = []
     for item in parsed_pairs:
         text = str(item.get("text") or "")
-        parse_id = parse_store.put(str(item.get("file_name") or "file"), str(item.get("media_type") or ""), text)
         # 2026-10-15 结构化综述等批量文件需要展示元数据：解析后从文本头部
         # 自动提取论文题名（前 500 字内首个 ≥8 字的连续行，去掉文件名噪声）
         _title = ""
@@ -1616,7 +1716,8 @@ async def parse_files(
                     or re.fullmatch(r"(单位代码|学号|分类号|密级|编号)\d+", _s_nospace)
                     or re.fullmatch(r"[A-Z]{1,6}\d{1,6}", _s_nospace))  # 分类号 TP319 裸码
                 if len(_s) >= 8 and not _s.startswith(("#", "摘要", "Abstract", "关键词", "Keywords", "http", "DOI", "收稿", "作者", "Preprint", "arXiv", "ARXIV", "单位代码", "学号", "分类号", "密级", "UDC", "论文编号", "工程编号")) \
-                        and not _is_form_field and not _re_title_journal.search(_s):
+                        and not _is_form_field and not _re_title_journal.search(_s) \
+                        and not re.match(r"(?i)^(published\s+as\s+a\s|under\s+review\s+as\s+a\s|published\s+in\s)", _s):
                     _title = _s[:200]
                     # 断行标题拼接（2026-10-19：19.pdf 标题跨两行只取到前半
                     # "…BLACK-"）：行尾连字符直接续接（BLACK-BOX 复合词），下一行
@@ -1625,12 +1726,22 @@ async def parse_files(
                     # 中文续行（2026-10-20：学位论文封面标题跨行"…社交媒体机器人/
                     # 检测框架"——纯汉字短行直接无空格拼接；含字母数字冒号的行不拼
                     _nx_cjk = bool(re.fullmatch(r"[\u4e00-\u9fff]{2,15}", _nx))
+                    # 续接排除元数据标签行（2026-11-09 用户实测：CNKI 网络首发版式
+                    # "文献编号"标签与值分两行、标签行紧邻题名行——4 个纯汉字恰好
+                    # 命中 CJK 续接条件被粘到题名尾（"…应用研究文献编号"）；期刊/
+                    # 学位论文封面的同类表单标签一并排除（去空白前缀判定）
+                    _nx_meta_label = bool(re.match(
+                        r"^(文献编号|论文编号|工程编号|网络首发|引用格式|收稿日期|修回日期|"
+                        r"基金项目|作者简介|文献标识码|文章编号|中图分类号|关键词|摘要|"
+                        r"单位代码|学号|分类号|密级|答辩日期|入学年份|培养单位|导师)",
+                        re.sub(r"[\s　]+", "", _nx)))
                     # 英文小写续行（2026-10-20：题名换行接介词/冠词"in Large…"）
                     _nx_lower_cont = bool(re.match(r"[a-z]", _nx)) and not _nx.endswith((".", "。"))
                     if _nx and "@" not in _nx and len(_nx) <= 60 and not _re_title_pageno.fullmatch(_nx) \
                             and (_title.endswith("-") or (_nx[:1].isupper() and _nx == _nx.upper() and len(_nx) >= 4) or _nx_lower_cont):
                         _title = (_title.rstrip() + (" " if not _title.endswith("-") else "") + _nx.strip())[:200]
-                    elif _nx_cjk and not _is_form_field and not _title.endswith(("。", "？", "！", "：", ":")):
+                    elif _nx_cjk and not _is_form_field and not _nx_meta_label \
+                            and not _title.endswith(("。", "？", "！", "：", ":")):
                         _title = (_title.rstrip() + _nx.strip())[:200]
                     break
         except Exception:
@@ -1670,6 +1781,9 @@ async def parse_files(
                     _title = _llm_title
         except Exception:  # noqa: BLE001 - 审核失败保持正则结果
             pass
+        # parse_store 存入（2026-11-04 修复：此前 put 在题名提取前引用了
+        # 未定义的 _title → UnboundLocalError 500；移到提取后，题名可存入）
+        parse_id = parse_store.put(str(item.get("file_name") or "file"), str(item.get("media_type") or ""), text, title=str(item.get("title") or _title or ""), moves=item.get("_moves"))
         results.append({"parse_id": parse_id, "file_name": item.get("file_name"), "char_count": len(text), "parsed_title": _title, "parsed_year": _year,
                         # 引用工具带解析文本（2026-10-18 用户定稿：文件解析后前端
                         # 自动提取引用句卡片，提交走信任卡片路径——输入侧卡片数=
@@ -1694,7 +1808,10 @@ def _file_endpoint(tool_id: str, multiple: bool):
         field = contract.primary_input_field
         uploads = [value for value in form.getlist(field) if isinstance(value, StarletteUploadFile)]
         if not uploads:
-            fallback_fields = ("files", "file", "document_set", "scientific_document_texts")
+            # scientific_document_full_text（2026-11-10 测试用例 TC-254/259：引用
+            # 意图文档规定的文件上传字段名此前不在回退清单，422"缺少上传字段"）
+            fallback_fields = ("files", "file", "document_set", "scientific_document_texts",
+                               "scientific_document_full_text")
             uploads = [
                 value for fallback in fallback_fields for value in form.getlist(fallback)
                 if isinstance(value, StarletteUploadFile)
@@ -1765,6 +1882,8 @@ def _file_endpoint(tool_id: str, multiple: bool):
                     "file_name": item["file_name"],
                     "media_type": item["media_type"],
                     "text": item["text"],
+                    **({"_moves": item["moves"]} if item.get("moves") else {}),
+                    **({"title": item["title"]} if item.get("title") else {}),
                 } for item in _ps.take_many(parse_ids)]
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -1773,15 +1892,35 @@ def _file_endpoint(tool_id: str, multiple: bool):
             # 49MB 级文件前 300k 全进结果（6183 句、语步文本数万字、document.abstract
             # 30 万字符直传前端拖死弹窗）。parse 阶段已提取的新 parse_id 文本就是摘要，
             # 只有老 parse_id（存的全量全文，>2000 字）才需要在提交侧补提取。
+            # 无摘要拦截（2026-11-07 用户定稿）：提交时整单 422 弹窗点名文件——
+            # parse 阶段无摘要文献存的是空串；老 parse_id 全文重提取仍无摘要同样拦截
             if tool_id in ABSTRACT_MOVE_TOOLS:
+                _no_abs: List[str] = []
                 for item in extracted:
                     _t = str(item.get("text") or "")
-                    if _t and len(_t) > 2000:
+                    if not _t.strip():
+                        _no_abs.append(str(item.get("file_name") or "未命名"))
+                        continue
+                    if len(_t) > 2000:
                         _ab, _ti = await _plain_abstract_title(_t)
                         if _ab:
                             item["text"] = _ab
+                        else:
+                            _no_abs.append(str(item.get("file_name") or "未命名"))
+                            continue
                         if _ti:
                             item["title"] = _ti
+                if _no_abs:
+                    # 42201 业务包络（2026-11-10 测试用例 TC-017②/048②：此前仅
+                    # {"detail":...} 非 Vue 通用错误包络）
+                    return JSONResponse(status_code=422, content={
+                        "code": 42201, "message": _no_abstract_message(_no_abs),
+                        "data": {"task_id": "", "tool_id": tool_id, "status": "failed",
+                                 "input_type": payload.get("input_type", "files"), "progress": 0,
+                                 "total": 0, "success_count": 0, "failed_count": 0,
+                                 "results": [], "summary": {}, "available_exports": ["json", "csv"]},
+                        "meta": {},
+                    })
             # 批量预解析提交支持异步（2026-09-09 实时进度需求）：Prefer: respond-async
             # → submit 立即返回 task_id，前端轮询 /tasks/{id}/progress，终态取
             # /tasks/{id}/vue-result（与同步响应同构）。此前 preparsed 分支提前
@@ -1822,7 +1961,16 @@ def _file_endpoint(tool_id: str, multiple: bool):
                              "results": [], "summary": {}, "available_exports": ["json", "csv"]},
                     "meta": {},
                 })
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            # 42201 业务包络（2026-11-10 测试用例：非引用工具的文件解析/无摘要
+            # 拦截此前仅 {"detail":...}，与 Vue 通用错误包络不一致）
+            return JSONResponse(status_code=422, content={
+                "code": 42201, "message": str(exc),
+                "data": {"task_id": "", "tool_id": tool_id, "status": "failed",
+                         "input_type": str(payload.get("input_type") or "file"), "progress": 0,
+                         "total": 0, "success_count": 0, "failed_count": 0,
+                         "results": [], "summary": {}, "available_exports": ["json", "csv"]},
+                "meta": {},
+            })
         finally:
             for upload in uploads:
                 await upload.close()
@@ -1948,7 +2096,10 @@ def relation_dependency_preview(payload: Dict[str, Any] = Body(...)) -> Dict[str
         "只输出JSON:{\"data\":[{\"head\":\"\",\"relation\":\"\",\"dependent\":\"\",\"sentence_id\":\"SENT-001\"}]}"
     )
     try:
-        out = glm_client.chat_json(system, f"分析以下文本的依存句法:\n{text}", timeout=30.0, max_tokens=2000)
+        # 2026-11-04 用户实测修复：上游记录实体多（68-72 个）时依存弧输出长，
+        # 30s/2000token 常超时或截断（"GLM接口请求超时"）。timeout 30→90、
+        # 输出预算 2000→3000（chat_json 解析失败仍会自动翻倍重试）
+        out = glm_client.chat_json(system, f"分析以下文本的依存句法:\n{text}", timeout=90.0, max_tokens=3000)
         arcs = out.get("data", out) if isinstance(out, dict) else []
         if not isinstance(arcs, list):
             arcs = []
@@ -2065,6 +2216,38 @@ def get_task_progress(task_id: str) -> Dict[str, Any]:
         "failed_count": task.get("failed_count", 0),
         "items": items_out,
     }}
+
+
+@router.get("/deepcluster/tasks/{task_id}/labels")
+def deep_cluster_task_labels(task_id: str) -> Dict[str, Any]:
+    """查询聚类任务已生成的类簇标签（2026-11-10 测试用例 TC-383：文档声明路径
+    此前 404 未实现）。返回该聚类任务最近一次标签生成（cluster-label 的
+    from-cluster-task）的标签列表；尚未生成过时返回 42201 业务包络提示先调用
+    /api/v1/cluster-labels/from-cluster-task，不自动触发生成（读操作无副作用）。
+    """
+    repository = get_integration_service().repository
+    if not repository.get_task(task_id):
+        return {"code": 42201, "message": f"聚类任务不存在：{task_id}", "data": {}}
+    labels: List[Dict[str, Any]] = []
+    # 最近若干条 cluster-label 任务里找关联该聚类任务的（请求参数含 cluster_task_id）
+    for task in repository.list_tasks(settings.DEFAULT_WORKSPACE_ID, limit=100):
+        if task.get("tool_id") != "cluster-label":
+            continue
+        payload = task.get("request_payload") if isinstance(task.get("request_payload"), dict) else {}
+        if str(payload.get("cluster_task_id") or "") != task_id:
+            continue
+        records = repository.list_results(task.get("id"))
+        if records:
+            result = records[-1].get("result") if isinstance(records[-1].get("result"), dict) else {}
+            labels = _list(result.get("labels")) or labels
+    if not labels:
+        return {
+            "code": 42201,
+            "message": f"聚类任务 {task_id} 尚无标签生成结果；请先调用 "
+                       "/api/v1/cluster-labels/from-cluster-task 生成标签后再查询",
+            "data": {"task_id": task_id, "labels": []},
+        }
+    return {"code": 0, "message": "success", "data": {"task_id": task_id, "labels": labels}}
 
 
 @router.get("/tasks/{task_id}/vue-result")
@@ -2255,13 +2438,42 @@ def compatible_history(
             "label": " · ".join(_parts),
         }
         if upstream_type == "entity":
-            # 实体预览从最新结果取（已批量加载，不再逐条 get_task_item）
-            source_text = str(result.get("original_sentence") or "")
+            # 实体预览从最新结果取（已批量加载，不再逐条 get_task_item）。
+            # 2026-11-04 用户实测修复：此前每条只回 5 个（载荷预览截断），下游
+            # "已识别实体列表"显示 5/72 误导——改为全量瘦身（只留 UI 消费的
+            # text/type/domain 三字段，剔除 context 等重字段，72 个也仅数 KB）
             _entities = result.get("entities") or result.get("entity_results") or []
-            option["sentence"] = source_text[:500]
-            option["entities"] = _entities[:5]
+            # 原始句子文本（语境片段）：上游 NER 记录不带 original_sentence
+            # （只有关系结果才透出全文），此前整栏空白——退化为实体语境句，
+            # 与关系抽取实际消费的输入完全同款（S1/S2/… 编号 + 去重，见
+            # _compose_entity_context），不设条数上限、按 1200 字截断
+            source_text = str(result.get("original_sentence") or "").strip()
+            if not source_text:
+                _ctx_seen: list = []
+                for _e in _entities:
+                    if not isinstance(_e, dict):
+                        continue
+                    _c = str(_e.get("context") or "").strip()
+                    if _c and not _c.startswith("/tmp/") and _c not in _ctx_seen:
+                        _ctx_seen.append(_c)
+                source_text = "\n".join(f"S{_j}: {_c}" for _j, _c in enumerate(_ctx_seen, 1))
+                # 语境句数组单独透出（前端逐行 S 编号渲染用；实体瘦身剥离了
+                # context 字段，此前前端 contexts 派生为空 → 预览退化单行）
+                option["contexts"] = _ctx_seen
+            option["sentence"] = source_text[:1200]
+            option["entities"] = [
+                {"text": e.get("text"), "type": e.get("type"), "domain": e.get("domain")}
+                for e in _entities if isinstance(e, dict) and e.get("text")
+            ]
         elif upstream_type == "cluster":
             # 聚类下游需要簇数/篇数/phrase_sets（弹窗"类簇预览"读这些字段）
+            # 聚类维度：深度聚类结果一直存着 cluster_dimension_name（技术路线/
+            # 应用场景聚类），此前此分支漏传 → 前端下拉摘要恒显"未记录"
+            option["dimension"] = str(
+                result.get("cluster_dimension_name")
+                or result.get("cluster_dimension")
+                or ""
+            ).strip()
             clusters = result.get("clusters") or []
             option["cluster_count"] = len(clusters)
             option["document_count"] = sum(len(c.get("doc_indices") or c.get("members") or []) for c in clusters if isinstance(c, dict))
@@ -2355,8 +2567,11 @@ def get_dictionary(dictionary_id: str, version: Optional[int] = Query(None, ge=1
     return {"code": 0, "data": value}
 
 
-@router.delete("/dictionaries/{dictionary_id}")
+@router.post("/dictionaries/{dictionary_id}")
 def delete_dictionary(dictionary_id: str) -> Dict[str, Any]:
+    """删除用户词典。POST 而非 DELETE（2026-11-08 前端网关禁用 PUT/DELETE/
+    OPTIONS 等不安全方法，接口全部收敛为 GET/POST；该路径无 POST 冲突，
+    且原 DELETE 版无任何前端/SDK/测试消费方，行为完全一致）"""
     deleted = resource_service.delete_dictionary(dictionary_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="用户词典不存在或已删除")

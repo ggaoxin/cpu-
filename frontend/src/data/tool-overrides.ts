@@ -101,7 +101,10 @@ function enrichPositionPreview(value: unknown, mode: PositionPreviewMode) {
       node.section = nextPositionText()
       handled.add('section')
     }
-    if (node.triple_id && !node.source_position && !node.position) {
+    // 2026-11-04 用户定稿：实体关系三元组不再带任何位置字段（句子位置列已撤），
+    // 演示数据的补位逻辑对 triple 跳过
+    if (node.triple_id && !node.source_position && !node.position
+        && !String(node.triple_id).startsWith('TRIPLE_')) {
       node.position = nextPosition()
       handled.add('position')
     }
@@ -685,6 +688,10 @@ const researchNerPreviewResponse = {
 
 // “预览可视化弹窗”使用的完整审核数据。在线测试仍由真实接口响应覆盖，
 // 此处只保证原型预览中的统计、实体详情和本体映射均可被完整检查。
+// 实体关系识别（历史记录模式）演示三元组：真实响应以 relation_triples/relations/
+// triples/relation_results 四个别名返回同一数组（2026-10-27 live 比对）
+const relationDemoTriples = [{ triple_id: 'TRIPLE_001', head: '阿司匹林', relation: '抑制', tail: '血小板聚集', subject: '阿司匹林', object: '血小板聚集', trigger: '抑制', context: '阿司匹林能够抑制血小板聚集。', dependency_path: '阿司匹林 ←[主语]— 抑制 —[宾语]→ 血小板聚集', confidence: 0.96 }]
+
 const domainNerPreviewResponse = {
   code: 200,
   message: 'success',
@@ -904,7 +911,9 @@ function mergeParams(base: ToolDefinition['params'], additions: ToolDefinition['
   return rows
 }
 
-const tiAlFundProjectText = '项目名称：TiAl合金中氢原子团簇的第一性原理计算及实验研究。\n项目摘要：TiAl合金是一种在汽车及航空航天等领域具有广阔应用前景的轻质高强结构材料。该类合金的本征低温脆性问题已开展了大量研究，但服役环境中氢原子引起的环境脆化仍缺少系统认识。本项目拟采用第一性原理计算和必要的实验方法，系统研究TiAl合金α2相、γ相及α2/γ界面中氢原子团簇行为，结合电子结构分析揭示氢原子团簇及固溶行为对缺陷和界面的影响，辨析TiAl合金中氢脆的微观机理。研究将为TiAl合金设计、制备和服役行为理解提供理论基础。\n关键词：第一性原理计算；氢原子团簇；缺陷；氢脆；TiAl合金。'
+// 2026-11-03 用户定稿：调用示例不出现 \n 转义符——演示文本一律单段（空白级
+// 变化不影响内容），段落分隔以句号+空格呈现
+const tiAlFundProjectText = '项目名称：TiAl合金中氢原子团簇的第一性原理计算及实验研究。 项目摘要：TiAl合金是一种在汽车及航空航天等领域具有广阔应用前景的轻质高强结构材料。该类合金的本征低温脆性问题已开展了大量研究，但服役环境中氢原子引起的环境脆化仍缺少系统认识。本项目拟采用第一性原理计算和必要的实验方法，系统研究TiAl合金α2相、γ相及α2/γ界面中氢原子团簇行为，结合电子结构分析揭示氢原子团簇及固溶行为对缺陷和界面的影响，辨析TiAl合金中氢脆的微观机理。研究将为TiAl合金设计、制备和服役行为理解提供理论基础。 关键词：第一性原理计算；氢原子团簇；缺陷；氢脆；TiAl合金。'
 
 const tiAlFundMoves = [
   {
@@ -1138,7 +1147,7 @@ const finalOverrides: Record<string, Partial<ToolDefinition>> = {
     modeLabels: { 'existing-result': '命名实体识别历史记录' },
     payload: { upstream_ner_record_id: 'NER-20260816-001' },
     response: {
-      code: 200,
+      code: 0,
       message: 'success',
       data: {
         upstream_ner_record_id: 'NER-20260816-001',
@@ -1152,7 +1161,13 @@ const finalOverrides: Record<string, Partial<ToolDefinition>> = {
         dependency_paths: [
           { triple_id: 'TRIPLE_001', path: '阿司匹林 ←[主语]— 抑制 —[宾语]→ 血小板聚集' }
         ],
-        relation_triples: [{ triple_id: 'TRIPLE_001', subject: '阿司匹林', relation: { code: 'INHIBITS', label: '抑制', trigger: '抑制' }, object: '血小板聚集', sentence_id: 'SENT-018', context: '阿司匹林能够抑制血小板聚集。', dependency_path: '阿司匹林 ←[主语]— 抑制 —[宾语]→ 血小板聚集', confidence: 0.96 }],
+        // 2026-10-27 live 比对：真实响应三元组用 head/relation(字符串)/tail 为主键
+        // （subject/object 同步冗余），并同时以 relation_triples/relations/triples/
+        // relation_results 四个别名返回同一数组；旧示例 relation 是对象、缺 3 别名
+        relation_triples: relationDemoTriples,
+        relations: relationDemoTriples,
+        triples: relationDemoTriples,
+        relation_results: relationDemoTriples,
         context_fragments: [{ sentence_id: 'SENT-018', text: '阿司匹林能够抑制血小板聚集。' }],
         rdf_representation: '<http://example.org/entity/阿司匹林> <http://example.org/relation/抑制> <http://example.org/entity/血小板聚集> .'
       }
@@ -1199,7 +1214,7 @@ const finalOverrides: Record<string, Partial<ToolDefinition>> = {
       ['cluster_task_id', 'string', 'conditional', '数据库中已完成的深度聚类历史任务编号'],
       ['label_length_limit', 'integer', 'optional', '标签最大长度'],
       ['language_type', 'string', 'optional', '输出语言：自动、中文或英文'],
-      ['distinctiveness_threshold', 'number', 'optional', '类簇间差异阈值，范围 0—1。不传该参数默认"自动"：不做差异化优化，以模型生成的标签为准；显式设定时低于阈值的标签强制优化到达标']
+      ['distinctiveness_threshold', 'number', 'optional', '类簇间差异阈值，范围 0—1，用户可选。不传该参数默认"自动"']
     ],
     demoBatchTextResult: alignedClusterLabelDemo,
     demoBatchFileResult: variantOf(alignedClusterLabelDemo, { meta: { input_type: 'files' } }),

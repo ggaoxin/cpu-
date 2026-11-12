@@ -1008,12 +1008,24 @@ def _task_semantic_groups(papers, task_rows, encoder, glm_client, floor: float,
                            if axis == "technical"
                            else (mv.get("研究背景") or [])[:2] + (mv.get("研究目的") or [])[:1])
 
+    # 逐对裁决（2026-11-03 性能优化：候选对彼此独立，并发 6 路与语步提取/任务
+    # 提取/簇命名同口径；pool.map 保序回填 → same_pairs 插入顺序与串行版一致，
+    # 并查集合并结果不变。此前逐对串行，20 篇 40+ 对 × 2-4s/对 = 数分钟纯等待）
+    def _judge(pair):
+        i, j = pair
+        return _llm_same_task(glm_client, task_rows[i], task_rows[j],
+                              _display_title(papers[i]), _display_title(papers[j]),
+                              sents_i=axis_sents[i] if i < len(axis_sents) else None,
+                              sents_j=axis_sents[j] if j < len(axis_sents) else None)
+
+    if cand:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(cand))) as pool:
+            verdicts = list(pool.map(_judge, cand))
+    else:
+        verdicts = []
     same_pairs: Dict[tuple, str] = {}
-    for i, j in cand:
-        verdict = _llm_same_task(glm_client, task_rows[i], task_rows[j],
-                                 _display_title(papers[i]), _display_title(papers[j]),
-                                 sents_i=axis_sents[i] if i < len(axis_sents) else None,
-                                 sents_j=axis_sents[j] if j < len(axis_sents) else None)
+    for (i, j), verdict in zip(cand, verdicts):
         # 裁决留痕（uvicorn 日志可查逐对判定，翻转/失败可追溯）
         print(f"[task-adjudicate] DOC{i + 1}×DOC{j + 1} cos={float(sims[i][j]):.2f}"
               f" → {verdict.get('same') or 'FAIL'} {verdict.get('task', '')}", flush=True)
@@ -1149,7 +1161,13 @@ def run_move_aligned_clustering(papers, *, selected_axis, glm_client, encoder=No
     representative_terms/members（members 供 phrase_sets/标签生成）。
     """
     n = len(papers)
-    moves = extract_moves_batch(papers, glm_client)
+    # 语步前移（2026-11-04 甲方响应时间优化）：预解析阶段已提取的语步直接
+    # 取用（跳过 30+ 秒的 LLM 批量提取）；任一篇缺 _moves 则整体走原路径
+    _pre = [p.get("_moves") for p in papers]
+    if all(isinstance(m, dict) and m for m in _pre) and len(_pre) == n:
+        moves = _pre
+    else:
+        moves = extract_moves_batch(papers, glm_client)
     # 题名不做解析（2026-09-06 用户定调）：文件模式 title=文件名（1.pdf），
     # 文本模式 title=用户手动填写的题名——直接使用，不从全文/摘要提取
     # （提取会把作者名/邮箱/摘要头当题目，反而引入干扰）
@@ -1163,8 +1181,14 @@ def run_move_aligned_clustering(papers, *, selected_axis, glm_client, encoder=No
         if encoder is None:
             raise ValueError("clustering_algorithm_type 指定算法依赖向量编码器（当前不可用），请选择 auto(自动选择)。")
         if cluster_count == 1:
-            groups = [{"name": "单一类簇（用户指定类簇数量=1）",
-                       "indices": list(range(n)), "keywords": []}]
+            # 单簇的语义字段也必须是内容而非参数说明（2026-11-09 甲方问题修复）：
+            # 此前 name=配置说明串"单一类簇（用户指定类簇数量=1）"、keywords 空，
+            # 直接进 topic_name；短语为空时归一化层还会把 topic_name 兜底进
+            # representative_terms——语义字段里全是参数说明。改为 LLM 生成语义
+            # 簇名+关键词（概括全量文献的共同主题），失败时保留中性形状名
+            groups = [{"name": "单一类簇", "indices": list(range(n)), "keywords": []}]
+            _name_fallback_groups(glm_client, papers, groups, moves,
+                                  language_type=language_type)
             method = "single_cluster_requested"
         elif anchor_docs:
             groups = _vector_anchor_groups(papers, moves, anchor_docs, selected_axis,
@@ -1182,10 +1206,13 @@ def run_move_aligned_clustering(papers, *, selected_axis, glm_client, encoder=No
         if not groups:
             # 用户指定单一类簇（k=1）：LLM 按语义分组必然产出多簇（综述粒度，k=1 语义
             # 上不可达——2026-10-09 实测要求 1 得 5），直接确定性输出全量单簇，保证
-            # 参数被忠实执行（锚点路径优先于本规则：用户上传类目时以类目为准）
+            # 参数被忠实执行（锚点路径优先于本规则：用户上传类目时以类目为准）。
+            # 语义字段修复同显式算法路径（2026-11-09）：LLM 语义簇名+关键词，
+            # 不再把参数说明串写进 topic_name/representative_terms
             if cluster_count == 1:
-                groups = [{"name": "单一类簇（用户指定类簇数量=1）",
-                           "indices": list(range(n)), "keywords": []}]
+                groups = [{"name": "单一类簇", "indices": list(range(n)), "keywords": []}]
+                _name_fallback_groups(glm_client, papers, groups, moves,
+                                      language_type=language_type)
                 method = "single_cluster_requested"
             elif USE_TASK_ANCHORED_GROUPING:
                 # 三段式任务锚定分组（2026-10-20 晚）：粒度=数值阈值而非提示词
@@ -1278,9 +1305,10 @@ def run_move_aligned_clustering(papers, *, selected_axis, glm_client, encoder=No
     quality = {
         "cluster_count": len(clusters),
         "intra_cluster_similarity": round(sum(multi) / len(multi), 3) if multi else None,
-        # algorithm_requested 如实回显（2026-10-09 起）：显式算法回显算法名，
-        # auto/None 保持 v3 设计名 move_aligned（历史记录口径不变）
-        "algorithm_requested": algorithm if algorithm and algorithm != "auto" else "move_aligned",
+        # algorithm_requested 回显用户请求值（2026-11-10 测试用例 TC-368：请求
+        # auto 时回显"move_aligned"被认定与请求不符——requested 回显请求、
+        # used 才是实际方法，两者职责分开；显式算法仍回显算法名）
+        "algorithm_requested": algorithm or "auto",
         "algorithm_used": method,
     }
     return {

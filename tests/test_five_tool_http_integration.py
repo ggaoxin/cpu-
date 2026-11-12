@@ -68,7 +68,8 @@ class FiveToolHttpIntegrationTests(unittest.TestCase):
             CORSMiddleware,
             allow_origins=settings.CORS_ORIGINS,
             allow_credentials=True,
-            allow_methods=["*"],
+            # 与正式服务同款收敛（2026-11-08 网关策略：应用全链路仅 GET/POST）
+            allow_methods=["GET", "POST"],
             allow_headers=["*"],
         )
         app.include_router(router, prefix="/api/v1")
@@ -141,8 +142,11 @@ class FiveToolHttpIntegrationTests(unittest.TestCase):
                 self.assertTrue(result[expected_field])
 
     def test_validation_and_cors(self):
+        # domain-classify 领域不再必填（2026-09-16 用户定调），缺 domain 已是合法
+        # 请求（仅 title 也构成分类输入）——非法载荷改为完全空载荷
+        # （→ 42201 没有可处理的输入数据）
         invalid = self.client.post("/api/v1/classify/domain/text", json={
-            "input_type": "text", "title": "测试", "abstract": "测试摘要",
+            "input_type": "text",
         })
         self.assertEqual(invalid.status_code, 422)
         self.assertEqual(invalid.json()["code"], 42201)
@@ -150,6 +154,8 @@ class FiveToolHttpIntegrationTests(unittest.TestCase):
             count = session.fetchone("SELECT COUNT(*) AS total FROM analysis_tasks")["total"]
         self.assertEqual(count, 0)
 
+        # OPTIONS 预检是浏览器跨域机制而非业务方法（2026-11-08 网关禁的是不安全
+        # 业务方法；预检针对 POST，在 GET/POST 白名单内，后端 CORS 能力保留）
         preflight = self.client.options(
             "/api/v1/keywords/zh/text",
             headers={

@@ -105,6 +105,10 @@ const enBatch: TextItem[] = [
 ]
 
 export const pureSingleTextByTool: Record<string, string> = {
+  // 2026-11-03 用户定稿：调用示例不出现 \n 转义符——fund 文本示例必须是申报书
+  // 体裁（后端校验 ≥3 个申报结构词，摘要体会被 42201 拒收，TiAl/α2γ 那篇属
+  // 文件模式示例），此处为申报书原文只做 \n→空格 的空白级处理
+  'fund-move': '一、立项依据 知识图谱构建在低资源场景面临语料稀缺与模态对齐困难的双重挑战，现有方法依赖大规模标注数据，难以迁移到垂直领域，亟需面向低资源场景的新方法。 二、研究目标与研究内容 本项目研究跨模态语义对齐与远程监督相结合的知识图谱构建方法，研究内容包括实体识别、关系抽取与跨模态对齐三个部分，技术路线为预训练模型微调结合弱监督学习。 三、预期成果与考核指标 预期成果为形成发明专利三项、学术论文五篇及原型系统一套，考核指标为实体对齐准确率不低于百分之八十五。',
   'zh-classify': zhGroundMotion,
   'en-classify': enVlm,
   'domain-classify': zhMedical,
@@ -118,6 +122,11 @@ export const pureSingleTextByTool: Record<string, string> = {
 }
 
 export const pureBatchTextByTool: Record<string, TextItem[]> = {
+  // 2026-10-28 用户反馈修复：摘要语步识别的批量文本此前落到 demo-data.generated
+  // 的整页快照（含期刊眉/ISSN/收稿日期/作者栏），不是摘要体裁——补映射走纯摘要，
+  // 与 zh-classify 等工具共用同一套 curated 语料
+  'zh-abstract-move': zhBatch,
+  'en-abstract-move': enBatch,
   'zh-classify': zhBatch,
   'en-classify': enBatch,
   'domain-classify': domainClassificationBatch,
