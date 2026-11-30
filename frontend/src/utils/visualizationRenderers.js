@@ -237,10 +237,7 @@ function renderAbstractMove(response, english = false) {
     const abstract = record.payload?.document?.abstract || record.payload?.abstract || ''
     const text = item.text || item.sentence || ''
     if (abstract && text) {
-      // 1. 精确匹配
-      let start = abstract.indexOf(text)
-      if (start >= 0) return `字符 ${start}–${start + text.length}`
-      // 2. 忽略空白差异匹配（GLM 切分/输出可能增减空格、换行、全角空格）
+      // 去空白索引映射（GLM 切分/输出可能增减空格、换行、全角空格）
       const normChars = []
       const mapToOriginal = []
       for (let i = 0; i < abstract.length; i++) {
@@ -250,15 +247,42 @@ function renderAbstractMove(response, english = false) {
         }
       }
       const normAbs = normChars.join('')
-      const normText = text.replace(/[\s　]/g, '')
-      if (normText) {
+      const normAbsLower = normAbs.toLowerCase()
+      // 定位器：精确 → 去空白 → 去空白+忽略大小写（英文摘要 GLM 可能改大小写），
+      // 返回原文区间 [start, end)，失败返回 null
+      const locate = piece => {
+        if (!piece) return null
+        let start = abstract.indexOf(piece)
+        if (start >= 0) return [start, start + piece.length]
+        const normText = piece.replace(/[\s　]/g, '')
+        if (!normText) return null
         let nStart = normAbs.indexOf(normText)
-        // 3. 去空白 + 忽略大小写（英文摘要 GLM 可能改大小写）
-        if (nStart < 0) nStart = normAbs.toLowerCase().indexOf(normText.toLowerCase())
-        if (nStart >= 0) {
-          const startIdx = mapToOriginal[nStart]
-          const lastIdx = mapToOriginal[Math.min(nStart + normText.length - 1, mapToOriginal.length - 1)]
-          return `字符 ${startIdx}–${(lastIdx ?? startIdx) + 1}`
+        if (nStart < 0) nStart = normAbsLower.indexOf(normText.toLowerCase())
+        if (nStart < 0) return null
+        const startIdx = mapToOriginal[nStart]
+        const lastIdx = mapToOriginal[Math.min(nStart + normText.length - 1, mapToOriginal.length - 1)]
+        return [startIdx, (lastIdx ?? startIdx) + 1]
+      }
+      // 1-3. 整段定位
+      const whole = locate(text)
+      if (whole) return `字符 ${whole[0]}–${whole[1]}`
+      // 4. 分段定位（2026-12-01 用户反馈：F1/F2 规则会产出非连续拼接语步——
+      //    "and finds that …" + "Experiments …" 两段不连续文本整段定位必失败，
+      //    此前直接降级句序号"1、3"。按句末标点拆开逐段定位，全部命中则显示
+      //    多段字符区间（相邻/重叠段合并）；任一段失败才降级句序号）
+      const pieces = text.split(/(?<=[.!?。！？])\s+/).map(s => s.trim())
+        .filter(s => s.replace(/[\s　]/g, '').length >= 2)
+      if (pieces.length >= 2) {
+        const ranges = pieces.map(locate)
+        if (ranges.every(Boolean)) {
+          const sorted = ranges.slice().sort((a, b) => a[0] - b[0])
+          const merged = []
+          for (const r of sorted) {
+            const last = merged[merged.length - 1]
+            if (last && r[0] <= last[1]) last[1] = Math.max(last[1], r[1])
+            else merged.push([r[0], r[1]])
+          }
+          return `字符 ${merged.map(r => `${r[0]}–${r[1]}`).join('、')}`
         }
       }
     }
@@ -435,8 +459,7 @@ function renderZhKeyword(response) {
   return `<div class="zh-keyword-visual-v670">
     ${summaryCards([['文献数量', records.length], ['关键词数量', unique], ['用户词典命中', hits], ['平均置信度', fixed(average(rows.map(item => item.confidence)))]], 'zh-keyword-summary-grid-v670', 'zh-keyword-summary-item-v670', 'zh-keyword-summary-value-v670', 'zh-keyword-summary-label-v670')}
     <div class="zh-keyword-result-card-v670"><div class="zh-keyword-result-title-v670">结构化关键词列表</div><div class="zh-keyword-result-table-wrap-v670"><table class="zh-keyword-result-table-v670"><thead><tr><th>文献</th><th>排序</th><th>关键词/短语</th><th>置信度</th><th>词典命中</th><th>权重变化</th></tr></thead><tbody>${rows.map((item, index) => `<tr>${mergedRecordCell(rows, index, item.record, item.record.name)}<td>${item.rank}</td><td><span class="zh-keyword-term-v670">${escapeHtml(item.keyword || item.term || '—')}</span></td><td>${confidence(item.confidence)}</td><td><span class="zh-keyword-dict-badge-v670 ${item.custom_dictionary_hit || item.adaptive_resource_match ? 'hit' : ''}">${item.custom_dictionary_hit || item.adaptive_resource_match ? '用户词典命中' : '未命中'}</span></td><td>${number(item.weight_change) > 0 ? `+${fixed(item.weight_change)}` : '0.00'}</td></tr>`).join('') || '<tr><td colspan="6">接口未返回有效关键词或关键短语。</td></tr>'}</tbody></table></div></div>
-    ${records.length > 1 ? `<div class="zh-keyword-result-card-v670"><div class="zh-keyword-result-title-v670">关键词汇总</div><div class="zh-keyword-result-table-wrap-v670 zh-keyword-frequency-table-wrap-v670"><table class="zh-keyword-result-table-v670 zh-keyword-frequency-table-v670"><thead><tr><th>序号</th><th>关键词/短语</th><th>出现次数</th></tr></thead><tbody>${[...frequencies.entries()].sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0], 'zh-CN')).map(([term, count], index) => `<tr><td>${index + 1}</td><td><span class="zh-keyword-frequency-term-v670">${escapeHtml(term)}</span></td><td><strong class="zh-keyword-frequency-count-v670">${count} 次</strong></td></tr>`).join('')}</tbody></table></div></div>` : ''}
-  </div>`
+      </div>`
 }
 
 function terminologyLabel(value) {
@@ -595,7 +618,7 @@ function renderDefinitions(response) {
   const reportConclusion = `本次共识别 ${definitionCount} 条概念定义句，提取 ${conceptCount} 个概念词并形成 ${mappingCount} 组结构化映射，平均置信度为 ${fixed(averageConfidence)}。${definitionDistributionTitle}各项统计均依据当前响应结果汇总。`
   return `<div class="definition-result-root" data-viz-group>
     <div class="definition-result-header"><div class="definition-tabs"><button class="definition-tab-btn active" data-viz-tab="results">概念定义句结果</button><button class="definition-tab-btn" data-viz-tab="mapping">概念—定义映射</button><button class="definition-tab-btn" data-viz-tab="statistics">识别统计分析报告</button></div><div class="definition-export-actions"><button class="definition-export-btn" data-viz-export="json">导出 JSON</button><button class="definition-export-btn" data-viz-export="csv">导出 CSV</button></div></div>
-    <div class="definition-tab-panel" data-viz-panel="results"><div class="distribution-table-wrap"><table class="distribution-table definition-result-table"><colgroup><col><col><col><col><col><col></colgroup><thead><tr><th>编号</th><th>文献题名</th><th>概念词提取结果</th><th>概念定义句</th><th>来源</th><th>置信度</th></tr></thead><tbody>${definitions.map((item, index) => `<tr><td>${escapeHtml(valueOf(item, ['definition_id', 'id'], `D${index + 1}`))}</td><td>${escapeHtml(item.__record?.name || item.__record?.file_name || item.__record?.payload?.document_title || item.document_title || '')}</td><td><span class="definition-concept-badge">${renderTextWithMath(valueOf(item, ['concept', 'term']))}</span></td><td>${renderTextWithMath(valueOf(item, ['definition_sentence', 'definition', 'sentence']))}</td><td>${escapeHtml(positionLabel(item))}</td><td>${confidence(item.confidence)}</td></tr>`).join('') || '<tr><td colspan="6">未识别到概念定义句。</td></tr>'}</tbody></table></div></div>
+    <div class="definition-tab-panel" data-viz-panel="results"><div class="distribution-table-wrap"><table class="distribution-table definition-result-table"><colgroup><col style="width:6%"><col style="width:12%"><col style="width:17%"><col style="width:41%"><col style="width:13%"><col style="width:11%"></colgroup><thead><tr><th>编号</th><th>文献题名</th><th>概念词提取结果</th><th>概念定义句</th><th>来源</th><th>置信度</th></tr></thead><tbody>${definitions.map((item, index) => `<tr><td>${escapeHtml(valueOf(item, ['definition_id', 'id'], `D${index + 1}`))}</td><td>${escapeHtml(item.__record?.name || item.__record?.file_name || item.__record?.payload?.document_title || item.document_title || '')}</td><td><span class="definition-concept-badge">${renderTextWithMath(valueOf(item, ['concept', 'term']))}</span></td><td>${renderTextWithMath(valueOf(item, ['definition_sentence', 'definition', 'sentence']))}</td><td>${escapeHtml(positionLabel(item))}</td><td>${confidence(item.confidence)}</td></tr>`).join('') || '<tr><td colspan="6">未识别到概念定义句。</td></tr>'}</tbody></table></div></div>
     <div class="definition-tab-panel" data-viz-panel="mapping" hidden><section class="definition-mapping-board"><header class="definition-mapping-board-head"><div><span>结构化映射结果</span><h3>概念—定义结构化映射</h3><p>按“概念词—定义内容”呈现当前响应中的结构化对应关系。</p></div><div class="definition-mapping-total"><b>${mappingCount}</b><span>组有效映射</span></div></header><div class="definition-mapping-list">${mappings.map((item, index) => `<article class="definition-mapping-card"><div class="definition-mapping-index">${String(index + 1).padStart(2, '0')}</div><div class="definition-mapping-concept"><strong>${renderTextWithMath(item.concept || '—')}</strong></div><div class="definition-mapping-arrow"><span>对应定义</span><i>→</i></div><div class="definition-mapping-text"><small>定义内容</small><p>${renderTextWithMath(item.definition || '—')}</p></div></article>`).join('') || '<div class="definition-mapping-empty">暂无概念—定义映射。</div>'}</div></section></div>
     <div class="definition-tab-panel" data-viz-panel="statistics" hidden><article class="definition-analysis-report"><header class="definition-report-cover"><div><h3>识别统计分析报告</h3><p>汇总当前概念定义识别的任务概况、识别质量与来源章节分布。</p></div></header><section class="definition-report-section"><h4><i>一</i>任务概况</h4><div class="definition-report-summary"><span><b>${definitionCount}</b><small>识别定义句</small></span><span><b>${conceptCount}</b><small>提取概念词</small></span><span><b>${mappingCount}</b><small>结构化映射</small></span></div></section><div class="definition-report-columns"><section class="definition-report-section"><h4><i>二</i>识别质量分析</h4><dl class="definition-report-definition"><div><dt>平均置信度</dt><dd>${fixed(averageConfidence)}</dd></div><div><dt>多定义概念词</dt><dd>${multiDefConcepts} 个</dd></div><div><dt>${coverageLabel}</dt><dd>${sectionRows.length}</dd></div></dl></section><section class="definition-report-section"><h4><i>三</i>${definitionDistributionTitle}</h4><div class="distribution-table-wrap"><table class="distribution-table definition-report-table"><thead><tr>${records.length > 1 ? '<th>编号</th>' : ''}<th>概念词</th><th>${definitionSourceHeading}</th><th>定义句数量</th><th>占比</th></tr></thead><tbody>${sectionRows.map(item => `<tr>${records.length > 1 ? `<td>${escapeHtml((item.ids || []).join('、') || '—')}</td>` : ''}<td>${escapeHtml((item.concepts || []).join('、') || '—')}</td><td>${escapeHtml(item.section || item.name || '未返回位置')}</td><td>${number(item.count)}</td><td>${fixed(item.percentage != null ? item.percentage : number(item.ratio) * 100, 1)}%</td></tr>`).join('') || `<tr><td colspan="${records.length > 1 ? 5 : 4}">暂无位置分布统计。</td></tr>`}</tbody></table></div></section></div><section class="definition-report-section definition-report-conclusion"><h4><i>四</i>分析结论</h4><p>${renderTextWithMath(reportConclusion)}</p></section></article></div>
   </div>`

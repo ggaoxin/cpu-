@@ -282,6 +282,13 @@ class SemanticApplicationService(ISemanticService):
     ) -> None:
         self._glm = glm
         self._rule_loader = rule_loader
+        # 概念定义同文本结果缓存（进程级 LRU，2026-11-30 用户定稿）：GLM temp=0
+        # 仍服务端非确定（MoE 路由/并行归约顺序/动态组批），同一文件重复测试每次
+        # 抽到不同子集。key=(缓存版本,领域,文本) sha256，value=(定义列表,截断块数)。
+        # 2 worker 进程各持独立副本（各自稳定即可）；prompt/分块变更时升版本失效。
+        import collections as _collections
+        self._definition_result_cache: "OrderedDict[str, tuple]" = _collections.OrderedDict()
+        self._definition_cache_lock = threading.Lock()
 
     @staticmethod
     def _resource_context(request: SemanticRequest, max_chars: int = 12000) -> str:
@@ -3754,8 +3761,9 @@ class SemanticApplicationService(ISemanticService):
         return final, dropped
 
     def _judge_domain_code(self, title: str, abstract: str, domain_list: list) -> Optional[tuple]:
-        """LLM 从 32 个专业领域中判断文本所属领域（2026-09-16 用户定调：领域
-        不必手选，大模型自动判断，判断范围固定在领域列表内）。
+        """LLM 从 34 个专业领域中判断文本所属领域（2026-09-16 用户定调：领域
+        不必手选，大模型自动判断，判断范围固定在领域列表内；2026-12-01 扩充
+        33 教育学/34 体育学——此前 32 域全理工科，G 类文献被迫硬塞错领域）。
 
         返回 (valid_domain 行, auto=True) 或 None（判断失败/超范围）。
         """
@@ -3764,6 +3772,13 @@ class SemanticApplicationService(ISemanticService):
         lines = "\n".join(domain_list)
         sysp = ("你是科技文献领域判定专家。根据文献标题与摘要判断其所属专业领域，"
                 f"只能从下列领域中选择（禁止编造列表外的编号）：\n{lines}\n"
+                "判定要领：将技术/方法应用于特定领域的研究（如'大数据赋能体育管理'"
+                "'AI辅助医疗诊断''机器学习预测材料性能'），应优先选择其**应用领域**"
+                "（医学=10、材料=14、教育=33、体育=34 等）而非技术本身所属领域"
+                "（AI/计算机=25）——论文的研究对象和落脚点在哪个领域，就归哪个"
+                "领域。体育教学/训练/场馆/赛事研究归 34，教育教学/高校管理研究"
+                "归 33。仅当论文本身研究技术/方法的改进（非应用）时才归技术领域"
+                "（25）。\n"
                 '只输出JSON：{"domain_code": "28"}')
         try:
             raw = self._glm.chat_json(
@@ -3786,7 +3801,7 @@ class SemanticApplicationService(ISemanticService):
         return None
 
     def _execute_domain_classification(self, code: str, request: SemanticRequest, fp, rule) -> SemanticResult:
-        """专业领域分类：用户指定领域(domain_code 01-32) → LLM 在该领域语境下选 CLC 细码 → resolve_code + 层级细化。
+        """专业领域分类：用户指定领域(domain_code 01-34) → LLM 在该领域语境下选 CLC 细码 → resolve_code + 层级细化。
 
         领域由用户在 params.domain_code 指定（必选），LLM 不再判领域，只在指定领域语境下选 CLC。
         复用 ac_zh 的 resolve_code 防幻觉 + 二阶段层级细化。
@@ -3797,7 +3812,7 @@ class SemanticApplicationService(ISemanticService):
         if not (title or abstract or full_text):
             raise ValueError("专业领域分类需提供 标题/摘要（text 传 paper JSON）")
 
-        # 用户指定领域（必选，params.domain_code = 01-32）
+        # 用户指定领域（必选，params.domain_code = 01-34）
         _raw_dc = (request.params or {}).get("domain_code", "")
         # 兼容 int 传入：其它客户端可能传数字 9；str 化后与 domain_list 的 "09" 按整数等价匹配
         domain_code = (_raw_dc if isinstance(_raw_dc, str) else str(_raw_dc)).strip()
@@ -3823,7 +3838,7 @@ class SemanticApplicationService(ISemanticService):
                 valid_domain, auto_judged = judged
         if valid_domain is None:
             raise ValueError(
-                f"ac_domain 需在 params.domain_code 指定领域(01-32)或留空由系统自动判断，got '{domain_code}'")
+                f"ac_domain 需在 params.domain_code 指定领域(01-34)或留空由系统自动判断，got '{domain_code}'")
         domain_code = valid_domain.split()[0]
         domain_name = valid_domain.split(None, 1)[1] if len(valid_domain.split(None, 1)) > 1 else valid_domain
 
@@ -4316,6 +4331,79 @@ class SemanticApplicationService(ISemanticService):
                             logger.info("rq-detect mineru 重抽后仍空,重试第 %d/3 次", _attempt + 2)
         # 仍空(摘要本无可识别 RQ)则 cleaned=[],交由后续去重/兜底逻辑接受空结果
 
+        # ③ 痛点/动机句后置过滤（2026-11-30 用户定稿规则，prompt 违例的代码层兜底）：
+        #    主语为"这种方式/现有方法/既有…/人工经验"等现成做法且描述其操作层缺陷
+        #    症状（响应滞后、投放不准、致使拥挤、难以捕捉）的句子是背景动机，不是
+        #    本文研究问题——system_prompt 已载此规则但 GLM 仍高频违例（城市轨道
+        #    交通突发客流案例：痛点句被抽为 main@0.9）。命中即移入 dropped；
+        #    知识缺口句（"X的机制尚不明确/现有研究尚未…"）不在过滤之列——那是
+        #    合法的显式研究问题（explicit），勿误伤；句含"本文/我们/旨在"等自身
+        #    动作标志的融合句（"针对现有方法X的问题，本文提出Y"）也不滤——那是
+        #    合法的高层问题框架句（yaml role 规则：其为 main）。
+        def _is_pain_point_sent(sent: str) -> bool:
+            _zh_existing = (
+                r"(这种|该|这类|上述|前述)(方式|方法|技术|手段|做法|模式|策略|方案|系统|模型|框架)"
+                r"|(现有|既有|传统|当前|主流|已有|现行)(方法|技术|方式|手段|做法|模式|预测|预警|"
+                r"识别|检测|诊断|评估|推荐|调控|策略|框架|系统|模型|方案|流程|经验)"
+                r"|人工经验|依赖人工|依靠人工|人工判断|经验判断"
+            )
+            _zh_limit = (r"滞后|不准|不足|低效|误差大|精度低|精度差|拥挤|瓶颈|粗放|被动|"
+                         r"难以|无法|不能|致使|导致|造成|缺乏")
+            _zh_self = r"本文|本研究|本工作|笔者|我们|旨在"
+            _en_existing = (
+                r"\b(this|such|these|those|the above|aforementioned)\s+(approach|method|technique|"
+                r"system|model|framework|strategy|pipeline)s?\b"
+                r"|\b(current|existing|traditional|conventional|prior|state-of-the-art|legacy|mainstream)\s+"
+                r"(methods?|approaches?|techniques?|systems?|models?|frameworks?|strategies?|"
+                r"practices?|predictions?|pipelines?|solutions?)\b"
+                r"|\bmanual\s+(experience|judgment|annotation|labelling|labeling)|"
+                r"human\s+(experience|judgment)|rely(?:s|ing)?\s+on\s+(?:manual|human)"
+            )
+            _en_limit = (r"\blags?\b|\blagging|inaccura|imprecise|fail(?:s|ed)?\s+to|cannot|"
+                         r"can\s+not|unable\s+to|suffer(?:s|ing)?\s+from|leads?\s+to|"
+                         r"result(?:s|ing)?\s+in|crowding|bottleneck|error-prone|coarse|delayed|"
+                         r"slow\s+to\s+respond")
+            _en_self = (r"this\s+(paper|study|work|article)|we\s+(propose|present|introduce|develop|"
+                        r"build|aim|design|investigate|address)|our\s+(approach|method|work|model|"
+                        r"framework)|in\s+this\s+(paper|work|study)")
+            if re.search(r"[一-鿿]", sent):
+                return bool(re.search(_zh_existing, sent) and re.search(_zh_limit, sent)
+                            and not re.search(_zh_self, sent))
+            return bool(re.search(_en_existing, sent, re.I) and re.search(_en_limit, sent, re.I)
+                        and not re.search(_en_self, sent, re.I))
+
+        def _filter_pain_points(items):
+            _keep, _drop = [], []
+            for it in items:
+                if _is_pain_point_sent(it.get("sentence") or ""):
+                    _drop.append({"sentence": (it.get("sentence") or "")[:40],
+                                  "reason": "痛点/动机句（主语为现有方式且描述其缺陷），非本文研究问题"})
+                else:
+                    _keep.append(it)
+            return _keep, _drop
+
+        cleaned, _pain_dropped = _filter_pain_points(cleaned)
+        if _pain_dropped:
+            dropped.extend(_pain_dropped)
+            logger.info("rq-detect 痛点/动机句过滤: 移除 %d 条", len(_pain_dropped))
+            # 全滤空时定向重抽：user_prompt 追加显式提醒（GLM 非确定性下重抽常直接
+            # 给出目标句）；仍全为痛点句则接受（该摘要或真无本文研究问题句）
+            if not cleaned:
+                user_prompt += ("\n注意：主语为现有/传统方式且描述其缺陷症状的句子是动机/背景，"
+                                "不要抽取；只抽取陈述本文自身要解决/探究/实现什么的句子。"
+                                if not is_en else
+                                "\nNote: sentences whose subject is an existing/traditional approach "
+                                "describing its limitations are motivation/background — do NOT extract them; "
+                                "extract only sentences stating what THIS paper addresses/investigates.")
+                for _attempt in range(2):
+                    _rc, _rd = _llm_extract_once()
+                    _rc, _rp = _filter_pain_points(_rc)
+                    dropped.extend(_rd)
+                    dropped.extend(_rp)
+                    if _rc:
+                        cleaned = _rc
+                        break
+
         # 近重复去重 + 主问题兜底
         # ① 同句的截断/扩写版（子串且长度比≥0.5）保留更长句、去较短句
         #   （LLM 偶把同一句的整句与截断版分别当 main/sub，如 ch4 整句+其子串）
@@ -4380,6 +4468,17 @@ class SemanticApplicationService(ISemanticService):
         if cleaned and not any(c.get("role") == "main" for c in cleaned):
             cleaned[0]["role"] = "main"
             cleaned[0]["parent_index"] = None
+        # ③b 父指针修复：痛点过滤/去重移除条目后，sub 的 parent_index 可能指向
+        #     已不存在的位置、自身或非 main 条目 → 重新指向当前首个 role=main；
+        #     无 main 或指向自身则清空
+        _main_idx = next((k for k, c in enumerate(cleaned) if c.get("role") == "main"), None)
+        for k, c in enumerate(cleaned):
+            if c.get("role") != "sub":
+                continue
+            _pi = c.get("parent_index")
+            if _pi is None or _pi == k or not (0 <= _pi < len(cleaned)) \
+                    or cleaned[_pi].get("role") != "main":
+                c["parent_index"] = _main_idx if (_main_idx is not None and _main_idx != k) else None
 
         result.success = True
         result.data = cleaned
@@ -6480,10 +6579,10 @@ class SemanticApplicationService(ISemanticService):
                 logger.warning("概念定义文本 %.1f 万字超 30 万上限，截取前 30 万字符处理", len(cleaned) / 10000)
                 cleaned = cleaned[:300000]
             if not cleaned.strip():
-                return []
+                return [], 0
             chunks = self._definition_chunks(cleaned)
             if not chunks:
-                return []
+                return [], 0
             domain_hint = ("\n文献所属领域：" + domain_name + "。概念判定优先考虑该领域的专业术语与表达习惯。"
                            if domain_name else "")
             sysp = (
@@ -6494,7 +6593,11 @@ class SemanticApplicationService(ISemanticService):
                 "噪声标准差与原始信号标准差的比值\"这类操作性定义）/ X即Y（亦即/即是/即为/意指 同此）"
                 "/ X称为Y（统称为/称之为/命名为/定名为/叫作/又称/亦称/也称 同此）/ X指的是Y / "
                 "X属于Y的类别 / 编号定义标签（\"定义1：…\"\"定义 2.1：…\"数学论文形式）/ "
-                "数学条件式定义（若…则称满足…的X为Y）。\n"
+                "数学条件式定义（若…则称满足…的X为Y）/ "
+                "英文变体（English definition patterns，与中文句式同等对待）："
+                "X is defined as Y / X denotes Y / we define X as Y / X refers to Y / "
+                "we refer to X as Y / By X we mean Y / X is termed (named/called) Y / "
+                "X is a Y that…。\n"
                 "非定义句（不抽）：描述重要性/作用/意义（X是...的关键/重要环节/前提/核心）；"
                 "描述方法步骤/流程/操作（将X按...聚类 / 基于...进行）；陈述结果/发现（X是最好的 / "
                 "结果表明）；公式符号说明（式中：l0为初始学习率 / γ为衰减系数）；比较/引述/数据描述；"
@@ -6520,9 +6623,15 @@ class SemanticApplicationService(ISemanticService):
                 raise RuntimeError(
                     f"GLM 调用失败（{_failed}/{len(batch_ds)} 块），概念定义识别中止，请重试")
             defs = []
+            _trunc_chunks = 0
             for d in batch_ds:
                 if d is None:
                     continue
+                # 截断自愈标记（glm_client._repair_json 修复成功的块打
+                # _json_truncated=True）：语法补全不恢复被截内容，尾部条目已
+                # 静默丢失——计数上报，结果标"可能不完整"（2026-11-30 用户定稿）
+                if isinstance(d, dict) and d.pop("_json_truncated", None):
+                    _trunc_chunks += 1
                 d = d.get("data", d) if isinstance(d, dict) else d
                 rs = d if isinstance(d, list) else (d.get("results", []) if isinstance(d, dict) else [])
                 for r in rs:
@@ -6546,36 +6655,13 @@ class SemanticApplicationService(ISemanticService):
                         "pattern": (r.get("pattern") or "").strip(),
                         "confidence": conf,
                     })
-            return defs
-
-        # 情况1：light 取文空 → 回退 mineru 重抽
-        if not text and _src_path and os.path.exists(_src_path):
-            logger.info("concept-definition light 取文空,回退 mineru 重抽: %s", _src_path)
-            text = self._mineru_full_refallback(_src_path) or ""
-        if not text:
-            raise ValueError("概念定义识别需提供 text 字段（文献全文）")
-
-        defs = _extract_defs(text)
-
-        # 情况2：LLM 判 0 → 回退 mineru 重抽重判（light 可能漏段，mineru 全文补）。
-        # 仅当现有文本较短(疑似 PyMuPDF 局部抽取)才重抽——双栏/扫描 PDF 的首遍
-        # 解析本就已回退 mineru 全文，重抽得到相同文本只白耗一遍解析(约70s/篇)。
-        if not defs and _src_path and os.path.exists(_src_path):
-            if len(text) < 6000:
-                logger.info("concept-definition LLM 判 0,文本较短(%d字),回退 mineru 重抽重判: %s",
-                            len(text), _src_path)
-                _mtxt = self._mineru_full_refallback(_src_path) or ""
-                if _mtxt and _mtxt != text:
-                    text = _mtxt
-                    defs = _extract_defs(text)
-            else:
-                logger.info("concept-definition LLM 判 0,文本已是全文(%d字),不重抽", len(text))
+            return defs, _trunc_chunks
 
         # LLM 清洗定义句：抽取的 sent 可能粘定义结束后的非定义尾巴（如"其表达式
         # 如式(1)所示"/"有助于模型..."），清洗只留定义核心，再组装定位
         def _clean_sents(defs_list):
             if not defs_list:
-                return defs_list
+                return defs_list, 0
             sysp = (
                 "你是文本清洗专家。输入一条从论文抽取的概念定义句，可能含定义结束后的"
                 "非定义补充内容。输出纯净的定义句——只保留 X是指Y / X指Y / X是一种Y 定义本身，"
@@ -6589,18 +6675,96 @@ class SemanticApplicationService(ISemanticService):
             prompts = ["定义句：%s" % d["sentence"] for d in defs_list]
             batch = self._glm_chat_batch(
                 sysp, prompts, temperature=0.0, timeout=60.0, max_tokens=500, max_workers=5)
+            _tn = 0
             for d, c in zip(defs_list, batch):
                 if c is None:
                     continue
+                if isinstance(c, dict) and c.pop("_json_truncated", None):
+                    _tn += 1
                 c = c.get("data", c) if isinstance(c, dict) else c
                 rs = c if isinstance(c, list) else (c.get("results", []) if isinstance(c, dict) else [])
                 if rs and isinstance(rs[0], dict):
                     cl = (rs[0].get("cleaned") or "").strip()
                     if cl:
                         d["sentence"] = cl
-            return defs_list
+            return defs_list, _tn
 
-        defs = _clean_sents(defs)
+        # 同文本结果缓存（2026-11-30 用户定稿）：GLM temp=0 仍服务端非确定，同一
+        # 文件重复测试每次抽到不同子集（一次 acc@k+diversity、一次 MUPO-Thinker）。
+        # 抽取+清洗两段 LLM 结果按 (缓存版本,领域,文本) 哈希整体缓存，重复测试
+        # 同文件命中缓存 → 跨次完全稳定。prompt/分块/重叠参数变更时升版本号失效。
+        # 两级：L1 进程内存 LRU（快） + L2 文件缓存（全 worker 共享）——2026-11-30
+        # 追修：仅内存缓存时 2 个 uvicorn worker 各持独立副本，请求轮转命中不同
+        # worker 时首次抽取结果不同（LLM 非确定），表现为同一文件"有 MUPO→没了
+        # →又有"翻转；L2 让首次抽取结果成为全后端唯一口径。
+        def _defs_llm_cached(src_text: str):
+            import hashlib as _hl
+            from config.settings import settings as _settings
+            _ver = "v2-en-variants-overlap-20261130"
+            _key = _hl.sha256(
+                (_ver + "\x00" + (domain_label or "") + "\x00" + src_text).encode("utf-8")
+            ).hexdigest()
+            with self._definition_cache_lock:
+                _hit = self._definition_result_cache.get(_key)
+                if _hit is not None:
+                    self._definition_result_cache.move_to_end(_key)
+                    logger.info("概念定义同文本缓存命中[L1内存](key=%s…, %d 条)", _key[:12], len(_hit[0]))
+                    return _hit
+            # L2 文件缓存（跨 worker 共享；原子写，两 worker 并发写同 key 最后写赢不损结构）
+            _cache_dir = str(_settings.PROJECT_ROOT / "output" / "definition_cache" / _key[:2])
+            _cf_path = os.path.join(_cache_dir, _key + ".json")
+            try:
+                if os.path.isfile(_cf_path):
+                    with open(_cf_path, encoding="utf-8") as _f:
+                        _cached = json.load(_f)
+                    if isinstance(_cached, list) and len(_cached) == 2 and isinstance(_cached[0], list):
+                        with self._definition_cache_lock:
+                            self._definition_result_cache[_key] = (_cached[0], _cached[1])
+                            self._definition_result_cache.move_to_end(_key)
+                        logger.info("概念定义同文本缓存命中[L2文件](key=%s…, %d 条)", _key[:12], len(_cached[0]))
+                        return _cached[0], _cached[1]
+            except Exception as _e:  # noqa: BLE001  文件损坏/读取异常不影响主路径
+                logger.debug("概念定义 L2 缓存读取失败(key=%s…): %s", _key[:12], _e)
+            _ds, _t1 = _extract_defs(src_text)
+            _ds, _t2 = _clean_sents(_ds)
+            _entry = (_ds, _t1 + _t2)
+            with self._definition_cache_lock:
+                self._definition_result_cache[_key] = _entry
+                while len(self._definition_result_cache) > 32:
+                    self._definition_result_cache.popitem(last=False)
+            try:
+                os.makedirs(_cache_dir, exist_ok=True)
+                _tmp = _cf_path + f".{os.getpid()}.tmp"
+                with open(_tmp, "w", encoding="utf-8") as _f:
+                    json.dump([_ds, _t1 + _t2], _f, ensure_ascii=False)
+                os.replace(_tmp, _cf_path)
+            except Exception as _e:  # noqa: BLE001  写失败仅失去共享性，不影响结果
+                logger.debug("概念定义 L2 缓存写入失败(key=%s…): %s", _key[:12], _e)
+            return _entry
+
+        # 情况1：light 取文空 → 回退 mineru 重抽
+        if not text and _src_path and os.path.exists(_src_path):
+            logger.info("concept-definition light 取文空,回退 mineru 重抽: %s", _src_path)
+            text = self._mineru_full_refallback(_src_path) or ""
+        if not text:
+            raise ValueError("概念定义识别需提供 text 字段（文献全文）")
+
+        defs, _trunc_n = _defs_llm_cached(text)
+
+        # 情况2：LLM 判 0 → 回退 mineru 重抽重判（light 可能漏段，mineru 全文补）。
+        # 仅当现有文本较短(疑似 PyMuPDF 局部抽取)才重抽——双栏/扫描 PDF 的首遍
+        # 解析本就已回退 mineru 全文，重抽得到相同文本只白耗一遍解析(约70s/篇)。
+        if not defs and _src_path and os.path.exists(_src_path):
+            if len(text) < 6000:
+                logger.info("concept-definition LLM 判 0,文本较短(%d字),回退 mineru 重抽重判: %s",
+                            len(text), _src_path)
+                _mtxt = self._mineru_full_refallback(_src_path) or ""
+                if _mtxt and _mtxt != text:
+                    text = _mtxt
+                    defs, _t_extra = _defs_llm_cached(text)
+                    _trunc_n += _t_extra
+            else:
+                logger.info("concept-definition LLM 判 0,文本已是全文(%d字),不重抽", len(text))
 
         # 合并去重 + 组装（source_position 容错跨行 \n：LLM 抽的 sent 已去 \n，原文
         # 可能跨行含 \n，用去 \n 后匹配 + 映射回原文位置，确保字符位置有值）
@@ -6645,9 +6809,47 @@ class SemanticApplicationService(ISemanticService):
 
         for item in defs:
             sent = item["sentence"]
-            if sent in seen:
+            # 折叠键（去空白+casefold）：精确重复与近重复统一在此键上判
+            _cf = (item.get("concept") or "").strip().casefold()
+            _fs = _re2.sub(r"\s+", "", sent).casefold()
+            if not _fs:
                 continue
-            seen.add(sent)
+            if _fs in seen:
+                continue  # 折叠精确重复（空白/大小写变体）
+            # 近重复合并（2026-11-30 用户反馈"为什么有两个一样的"）：块间重叠句
+            # 被相邻两块各抽一次、边界略不同（一条带 "we introduce…" 引入语、
+            # 一条从概念词起句，如 acc@k）——精确去重拦不住。两种形态判同一定义：
+            # ① 折叠句互为子串且长度比 ≥0.6（边界截取差异）；
+            # ② 语序重排复述（2026-11-30 用户实测 acc@k 仍漏并："acc@k is a
+            #    more relaxed metric…" 与 "we introduce a more relaxed metric,
+            #    acc@k, …" 内容词同集但互不为子串，①判不出）：折叠句 4-gram
+            #    Jaccard ≥0.6 判同义复述——实测该对 0.782，两条真不同的定义
+            #    （LSTM 两次定义）对照 0.25，阈值居中防误并；过短句（<20 折叠
+            #    字符）gram 噪声大不参与②
+            # 保留更长（含引入语更完整）的一条；新句更长时原位替换
+            def _gram4_jac(_x: str, _y: str) -> float:
+                _gx = {_x[i:i + 4] for i in range(len(_x) - 3)}
+                _gy = {_y[i:i + 4] for i in range(len(_y) - 3)}
+                if not _gx or not _gy:
+                    return 0.0
+                return len(_gx & _gy) / len(_gx | _gy)
+
+            _dup_idx = -1
+            for _k, _prev in enumerate(out):
+                _kc, _ks = _prev["_cf"], _prev["_fs"]
+                if _kc != _cf:
+                    continue
+                _lo, _hi = (_ks, _fs) if len(_ks) <= len(_fs) else (_fs, _ks)
+                _is_dup = (
+                    (_lo and _lo in _hi and len(_lo) >= len(_hi) * 0.6)
+                    or (len(_ks) >= 20 and len(_fs) >= 20
+                        and _gram4_jac(_ks, _fs) >= 0.6)
+                )
+                if _is_dup:
+                    _dup_idx = _k
+                    break
+            if _dup_idx >= 0 and len(_fs) <= len(out[_dup_idx]["_fs"]):
+                continue  # 已有更完整版本，丢弃较短新句
             start = text.find(sent)
             end = start + len(sent) if start >= 0 else None
             if start < 0:
@@ -6658,10 +6860,20 @@ class SemanticApplicationService(ISemanticService):
                     start = _flat_to_orig(fs)
                     end = _flat_to_orig(fs + len(sent) - 1) + 1
             if start < 0:
+                # 大小写不敏感匹配（2026-11-30 用户实测：LLM 偶发改句首大小写
+                # "We introduce" vs 原文 "we introduce"，三级精确匹配全部落空
+                # → 位置 null。casefold 后在去 \n 文本中匹配，映射回原文位置）
+                _flat_ci = _re2.sub(r"[\n\r]", "", text).casefold()
+                _sent_ci = sent.casefold()
+                fs = _flat_ci.find(_sent_ci)
+                if fs >= 0:
+                    start = _flat_to_orig(fs)
+                    end = _flat_to_orig(fs + len(sent) - 1) + 1
+            if start < 0:
                 _loc = _locate_norm(sent)
                 if _loc:
                     start, end = _loc
-            out.append({
+            _built = {
                 "sentence": sent,
                 "concept": item["concept"],
                 "definition": sent,
@@ -6674,7 +6886,15 @@ class SemanticApplicationService(ISemanticService):
                     "end": end,
                 },
                 "confidence": item["confidence"],
-            })
+                # 内部键：近重复比较用（返回前剥除）
+                "_cf": _cf,
+                "_fs": _fs,
+            }
+            if _dup_idx >= 0:
+                out[_dup_idx] = _built  # 新句更长更完整，原位替换
+            else:
+                out.append(_built)
+            seen.add(_fs)
 
         # 按概念词聚合（2026-10-11 用户需求：同一概念的多条定义聚合在一起，
         # 各定义的来源位置分开）。LSTM 在论文中被定义两次 → 一条聚合记录含两个定义
@@ -6757,8 +6977,14 @@ class SemanticApplicationService(ISemanticService):
                 if "confidence" in _x:
                     _all_conf.append(_x["confidence"])
         result.confidence = sum(_all_conf) / max(len(_all_conf), 1)
+        if _trunc_n:
+            # 截断自愈有损上报（2026-11-30 用户定稿）：有块输出被截断后语法修复，
+            # 尾部定义条目可能已丢失——结果标"可能不完整"，可观测可追溯
+            logger.warning("概念定义 GLM 输出截断修复 %d 块，结果可能不完整", _trunc_n)
+            result.evidence = [{"warning": f"GLM 输出截断修复 {_trunc_n} 块，结果可能不完整（尾部条目可能丢失）"}]
         result.raw = json.dumps({"n_definitions": _n_defs,
-                                 "domain_label": domain_label, "output_format": output_format}, ensure_ascii=False)
+                                 "domain_label": domain_label, "output_format": output_format,
+                                 "truncated_chunks": _trunc_n}, ensure_ascii=False)
         return result
 
     def _clean_definition_text(self, text: str) -> str:
@@ -6831,6 +7057,10 @@ class SemanticApplicationService(ISemanticService):
         import re as _re
         pieces = _re.split(r"(?<=[。！？])(\s*)|(?<=[.!?])(?!\d)(\s+)", text)
         chunks, cur = [], ""
+        # 块间重叠 1 句（2026-11-30 用户定稿）：定义句跨块边界时两块各见一半，
+        # 双双不报 → 稳定漏抽。新块开头携带上一块最后一句（超长句不携带，防块
+        # 尺寸膨胀）；重叠句在两块中被抽到时由上游 sentence 精确去重合并。
+        last_sent, prev_tail = "", ""
         # pieces 形如 [句, 空白, 句, 空白, ..., 句?]；交替分支未参与的捕获组返回
         # None，统一兜底成 ""。句与其后空白原样拼回。
         i = 0
@@ -6842,9 +7072,12 @@ class SemanticApplicationService(ISemanticService):
                 continue
             if len(cur) + len(sent) > chunk_size and cur:
                 chunks.append(cur)
-                cur = sent.lstrip()
+                prev_tail = last_sent if 0 < len(last_sent) <= 1500 else ""
+                cur = (prev_tail + sent.lstrip()) if prev_tail else sent.lstrip()
             else:
                 cur += sent + sep
+            if sent.strip():
+                last_sent = sent
         if cur:
             chunks.append(cur)
         return chunks
@@ -7178,6 +7411,69 @@ class SemanticApplicationService(ISemanticService):
             terms = []
         cls._LOC_LEXICON_CACHE = (mt, terms)
         return terms
+
+    @staticmethod
+    def _dedupe_ner_entities(entities: list) -> list:
+        """实体去重（2026-11-30 用户定稿：实体识别结果不得出现重复）。
+
+        ① 折叠键精确去重：(去空白+casefold 文本, 类型, 领域) 全等视为同一实体。
+           修主校验去重用精确键拦不住的变体——"GPT-5- Thinking" vs "GPT-5-Thinking"
+           （空白变体）、"Transformer" vs "transformer"（大小写变体）。
+        ② 同类型前缀变体去重：短者是长者的前缀、长度比 ≥0.6、且剩余部分以
+           分隔符+字母数字开头（版本/参数量后缀形态，Qwen2.5-VL → Qwen2.5-VL-7B），
+           保留更具体的长者。剩余为汉字的中文复合词（如 强化学习 vs 深度强化学习，
+           且后者以前缀关系衡量根本不满足）天然不合并，防过度归并。
+        在类型改判/词表补抽/变体归一全部完成后、语境截取前调用。
+        """
+        import re as _re
+
+        def _fold(s) -> str:
+            return _re.sub(r"\s+", "", str(s or "")).casefold()
+
+        # ① 折叠键精确去重
+        _seen: set = set()
+        _keep: list = []
+        for _e in entities:
+            if not isinstance(_e, dict):
+                _keep.append(_e)
+                continue
+            _t = str(_e.get("text") or "").strip()
+            if not _t:
+                continue
+            _k = (_fold(_t), str(_e.get("type") or "").strip(),
+                  str(_e.get("domain") or "").strip())
+            if _k in _seen:
+                continue
+            _seen.add(_k)
+            _keep.append(_e)
+        # ② 同类型前缀变体去重（保留更长者）
+        _drop = set()
+        for _a in range(len(_keep)):
+            if _a in _drop or not isinstance(_keep[_a], dict):
+                continue
+            _ea = _keep[_a]
+            _fa = _fold(_ea.get("text"))
+            _ka = (str(_ea.get("type") or "").strip(), str(_ea.get("domain") or "").strip())
+            if len(_fa) < 4:
+                continue  # 过短前缀（如 MUPO）与长者并存时信息量不同，保守不并
+            for _b in range(len(_keep)):
+                if _b == _a or _b in _drop or not isinstance(_keep[_b], dict):
+                    continue
+                _eb = _keep[_b]
+                if (str(_eb.get("type") or "").strip(), str(_eb.get("domain") or "").strip()) != _ka:
+                    continue
+                _fb = _fold(_eb.get("text"))
+                if len(_fb) <= len(_fa):
+                    continue
+                if not _fb.startswith(_fa):
+                    continue
+                if len(_fa) < len(_fb) * 0.6:
+                    continue
+                if not _re.match(r'^[-.·\s]*[0-9A-Za-z]', _fb[len(_fa):]):
+                    continue  # 剩余是汉字复合（强化学习→深度强化学习类），不并
+                _drop.add(_a)  # 丢弃较短者，保留更具体的较长者
+                break
+        return [e for i, e in enumerate(_keep) if i not in _drop]
 
     def _boost_locations_from_lexicon(self, entities: list, eff_text: str) -> list:
         """地名词表后验补抽：词表词在文本中出现且未被任何现有实体覆盖、后面
@@ -7655,6 +7951,20 @@ class SemanticApplicationService(ISemanticService):
             out = [e for e in out
                    if not (isinstance(e, dict) and e.get('type') == 'LOCATION'
                            and str(e.get('text', '')).strip() in _generic_loc)]
+            # AI 模型/产品名不是 PERSON（2026-11-30 用户反馈"千问Qwen2.5-VL-7B"
+            # 被误判人名；LLM 对 prompt 排除项执行不稳，确定性兜底）：真人姓名
+            # 不含 ASCII 数字——含数字版本号/参数量，或命中大模型品牌词的
+            # "PERSON" 一律丢弃（产品名在四类中无所属，不输出）
+            import re as _reP
+            _llm_brand_re = _reP.compile(
+                r'(千问|通义|文心|豆包|Qwen(?![a-z])|GPT(?![A-Za-z])|ChatGPT|GLM(?![a-z])'
+                r'|LLaMA|Llama(?![a-z])|DeepSeek|InternVL|Claude(?![a-z])|Gemini|Mistral'
+                r'|Baichuan|ERNIE(?![A-Za-z])|Kimi(?![a-z])|Moonshot|Doubao|MiniCPM'
+                r'|Vicuna|Gemma(?![a-z])|Phi-\d)', _reP.I)
+            out = [e for e in out
+                   if not (isinstance(e, dict) and e.get('type') == 'PERSON'
+                           and (_reP.search(r'\d', str(e.get('text') or ''))
+                                or _llm_brand_re.search(str(e.get('text') or ''))))]
         # 科研 NER 词表补抽（INSTRUMENT/METHOD，与通用 NER 地名词表同模式）
         if code == 'ner_research' and isinstance(out, list) and text:
             try:
@@ -7670,6 +7980,47 @@ class SemanticApplicationService(ISemanticService):
                         and _reF.search(r'(管理系统|服务系统|系统|数据中心|共享中心|平台)$',
                                         str(_e.get('text') or '').strip()):
                     _e['type'] = 'INSTRUMENT'
+            # 现成预训练模型产品改判 INSTRUMENT（2026-11-30 用户定稿：第三方模型=
+            # 研究工具，与"系统/平台=仪器设备"同口径；本文自研模型如 MUPO-Thinker
+            # 保持 METHOD）：METHOD 实体命中第三方模型品牌词时确定性改判——LLM 对
+            # prompt 改判执行不稳的兜底。品牌词加 (?![a-z]) 防前缀误伤（GPTQ 是量化
+            # 方法不是 GPT 模型）
+            _llm_brand_re = _reF.compile(
+                r'(千问|通义|文心|豆包|Qwen(?![a-z])|GPT(?![A-Za-z])|ChatGPT|GLM(?![a-z])'
+                r'|LLaMA|Llama(?![a-z])|DeepSeek|InternVL|Claude(?![a-z])|Gemini|Mistral'
+                r'|Baichuan|ERNIE(?![A-Za-z])|Kimi(?![a-z])|Moonshot|Doubao|MiniCPM'
+                r'|Vicuna|Gemma(?![a-z])|Phi-\d)', _reF.I)
+            for _e in out:
+                if isinstance(_e, dict) and _e.get('type') == 'METHOD' \
+                        and _llm_brand_re.search(str(_e.get('text') or '').strip()):
+                    _e['type'] = 'INSTRUMENT'
+            # 家族前缀改判（2026-11-30）：METHOD 实体是某 INSTRUMENT 实体的前缀
+            # （版本/参数量后缀形态，如 VLAA-Thinker → VLAA-Thinker-7B 已判
+            # INSTRUMENT）→ 同族皆第三方模型，改判 INSTRUMENT；自研家族
+            # （MUPO-Thinker 系）无 INSTRUMENT 兄弟不受影响
+            def _fold_t(_s) -> str:
+                return _reF.sub(r"\s+", "", str(_s or "")).casefold()
+            _instr_folds = [_fold_t(_e.get("text")) for _e in out
+                            if isinstance(_e, dict) and _e.get("type") == "INSTRUMENT"]
+            for _e in out:
+                if not (isinstance(_e, dict) and _e.get("type") == "METHOD"):
+                    continue
+                _f = _fold_t(_e.get("text"))
+                if len(_f) < 4:
+                    continue
+                for _g in _instr_folds:
+                    if _g.startswith(_f) and len(_f) >= len(_g) * 0.6 \
+                            and _reF.match(r'^[-.·\s]*[0-9A-Za-z]', _g[len(_f):]):
+                        _e["type"] = "INSTRUMENT"
+                        break
+            # 同文双类型收敛（2026-11-30）：同一实体文本同时被判 METHOD 与
+            # INSTRUMENT（LLM 分块判定不一致，如 VLM-R1 两块两种判法）——按
+            # "模型产品=INSTRUMENT"口径保留 INSTRUMENT 条目、丢弃 METHOD 条目
+            _instr_texts = {_fold_t(_e.get("text")) for _e in out
+                            if isinstance(_e, dict) and _e.get("type") == "INSTRUMENT"}
+            out = [e for e in out
+                   if not (isinstance(e, dict) and e.get("type") == "METHOD"
+                           and _fold_t(e.get("text")) in _instr_texts)]
         # 专业领域 NER 防串域（2026-09-11 用户反馈：ResNet 计算机视觉论文全被
         # 硬塞成 化工/MATERIAL）：AI/CS 方法名（网络/算法/优化器/损失函数/插值/
         # 退火/均衡化词尾）不是任何领域的专业实体——LLM 对"空数组合法"执行
@@ -7780,6 +8131,15 @@ class SemanticApplicationService(ISemanticService):
                 out = self._merge_ner_variants(out)
             except Exception:  # noqa: BLE001
                 pass
+
+        # 实体去重（2026-11-30 用户定稿：实体识别结果不得出现重复）——在类型改判/
+        # 词表补抽/变体归一全部完成后、语境截取前统一收口（三 NER 均适用；
+        # ner_relation 是三元组不是实体列表，不适用）
+        if code in ('ner_general', 'ner_research', 'ner_domain') and isinstance(out, list):
+            _n_before = len(out)
+            out = self._dedupe_ner_entities(out)
+            if len(out) < _n_before:
+                logger.info("ner 去重: %d → %d 实体 (code=%s)", _n_before, len(out), code)
 
         # 填充语境片段：用实体 start/end 在送入 LLM 的文本中截取所在句子，供前端
         # "语境片段"/"关联上下文"列展示（GLM output_schema 未含 context 字段）

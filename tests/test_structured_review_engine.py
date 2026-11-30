@@ -104,7 +104,9 @@ class StructuredReviewEngineTests(unittest.TestCase):
             self.assertTrue(set(section["evidence_ids"]).issubset(evidence_ids))
         for question in output["tree"]:
             for method in question["methods"]:
-                self.assertEqual(method["progress"], [])
+                # 三层结构兜底（2026-11-29）：无结果线索句时从来源文档取
+                # 信息量最大句作进展证据，progress 不再为空
+                self.assertTrue(method["progress"])
 
     def test_duplicate_document_id_is_rejected(self):
         duplicated = list(self.raw_documents) + [{"document_id": "D01", "text": "另一篇文献内容。"}]

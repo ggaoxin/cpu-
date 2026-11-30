@@ -221,10 +221,10 @@ for f in sorted(os.listdir(base)):
 - 评测命令：`python -m training.eval_classification --code ac_en --papers .../en_paper_50.json --gold .../en_paper_50_clc_classification.json --n 50`
 
 ### 4.10 专业领域科技文献分类（ac_domain）✅ 管线+评测已交付
-- **任务**：两层分类——第一层 32 个专业领域（用户划定自定义体系）；第二层基于 RAG(clc_meta_full) 的细粒度中图法号。
+- **任务**：两层分类——第一层 34 个专业领域（原 32 理工域，2026-12-01 扩充 33 教育学/34 体育学覆盖 G 类文献）；第二层基于 RAG(clc_meta_full) 的细粒度中图法号。
 - **数据**：`/root/autodl-tmp/datasets/professional_domain_classification_32x2_zh_simple.json`（64篇，32领域×2）+ `professional_domain_64_classification.json`（Claude 自主判定 gold，两层标注）
-- **管线**：`_execute_domain_classification`（engine_type=domain_classification）——LLM 一次出 domain_code(01-32)+clc_code → 校验 domain 在列表内 → resolve_code+二阶段层级细化 clc。复用 ac_zh 的 resolve_code/`_refine_main_hierarchy`。
-- **关键文件**：`rules/auto_classification/ac_domain.yaml`（含 32 领域 domain_list）、`scripts/author_domain_standard.py`（gold）、`training/eval_domain_classification.py`（两层评测）
+- **管线**：`_execute_domain_classification`（engine_type=domain_classification）——domain 由自动判定或用户指定（domain_code 01-34）→ 校验 domain 在列表内 → LLM 在领域语境下选 clc_code → resolve_code+二阶段层级细化。复用 ac_zh 的 resolve_code/`_refine_main_hierarchy`。
+- **关键文件**：`rules/auto_classification/ac_domain.yaml`（含 34 领域 domain_list）、`scripts/author_domain_standard.py`（gold）、`training/eval_domain_classification.py`（两层评测）
 - **评测**（64篇0失败）：**domain_acc=0.938**（第一层32领域）、**clc_branch_acc=0.984**（第二层CLC学科）、clc_hier_acc=0.625、clc_acc=0.172、防幻觉=1.0
 - **4 个领域判错均为边界模糊**（地热跨地质/能源、合金跨材料/冶金、太阳能电池跨能源/材料、电力调度跨电气/能源——CLC 都落在正确学科），非真错。
 - 评测命令：`python -m training.eval_domain_classification --n 64`

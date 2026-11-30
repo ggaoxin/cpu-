@@ -174,6 +174,12 @@ class GLMClient:
         try:
             repaired = self._repair_json(raw)
             logger.warning("GLM JSON 疑似截断，已补全修复后解析成功")
+            if isinstance(repaired, dict):
+                # 截断自愈有损标记（2026-11-30 用户定稿）：语法补全只闭合括号/引号，
+                # 不恢复被截内容——尾部条目已丢失。打 _json_truncated 供调用方
+                # （如概念定义批量抽取）上报"结果可能不完整"；关注该键的调用方
+                # pop 后使用，不关注的自然忽略（读各自字段不受影响）
+                repaired["_json_truncated"] = True
             return repaired
         except json.JSONDecodeError:
             pass

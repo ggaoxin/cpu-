@@ -17,12 +17,17 @@ from infrastructure.llm.glm_client import glm_client
 from training.config import GLM_TEMPERATURE
 from training.conflict_review import review as conflict_review
 from training.profile import get_profile
-from training.rule_engine import reassemble_spans, verify_and_adjust
+from training.rule_engine import reassemble_spans, repair_span_verbatim, verify_and_adjust
 from training.rule_lib import RuleLib
 
 logger = logging.getLogger(__name__)
 
-
+# LLM 摘录标点修复（2026-11-30 用户实测：GLM 偶发丢摘录中的逗号——"本文从
+# PEER 数据库选取地震动记录先利用…"丢"记录，"后的逗号——非逐字子串导致
+# 逐字校验/小句切分/原文定位全链失守：方法段 start/end=null 前端降级显示
+# 句序号、背景被小句对齐层顺势吞并方法内容）。修复：去空白+去标点后在
+# 原文做唯一窗口匹配，命中则回写原文切片（含紧邻尾标点），歧义/未命中
+# 原样返回不硬修）
 def _call_llm(abstract: str, rule_lib: RuleLib, temperature: float, client=None) -> tuple:
     """GLM 主调用（prompt 只含抽象判定原则，不逐条拼规则）。
 
@@ -82,6 +87,9 @@ def classify_full(
     """
     model_client = client or glm_client
     spans_llm, llm_ok, llm_conf = _call_llm(abstract, rule_lib, temperature, model_client)
+    # 标点修复（2026-11-30）：LLM 摘录偶发丢逗号 → 非逐字 → 下游逐字校验/
+    # 小句切分/定位全链失守。出仓前统一修复回原文切片（唯一命中才修）
+    spans_llm = {m: repair_span_verbatim(v, abstract) for m, v in spans_llm.items()}
     res = verify_and_adjust(abstract, spans_llm, rule_lib, domain=domain)
 
     sent_analysis = res["sentences"]

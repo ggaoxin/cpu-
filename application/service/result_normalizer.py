@@ -255,10 +255,36 @@ def normalize_result(tool_id: str, raw: Any, payload: Dict[str, Any]) -> Dict[st
         # 定义句输出契约 = 弹窗读取字段：概念词/定义句/定义内容/置信度/复核状态/
         # 来源位置(positionLabel)。pattern(命中规则内部值)/normalized_concept/
         # context_before/context_after(引擎中间字段)弹窗不读取，不进公开响应
+        # 字段清理 + source_position 提升（2026-11-30 用户实测 acc@k 来源未返回：
+        # 引擎输出 source_position:{start,end} 嵌套对象，前端读顶层 start/end
+        # 找不到 → "位置未返回"。_flat 是副本，输出返回的是 defs 原始结构——
+        # 必须直接在 defs 的嵌套 definitions 上操作）
         for _d in _flat:
             if isinstance(_d, dict):
                 for _drop in ("pattern", "normalized_concept", "context_before", "context_after"):
                     _d.pop(_drop, None)
+        def _promote_source_position(item):
+            if not isinstance(item, dict):
+                return
+            _sp = item.get("source_position")
+            if isinstance(_sp, dict) and _sp.get("start") is not None:
+                item.setdefault("start", _sp.get("start"))
+                item.setdefault("end", _sp.get("end"))
+                item.pop("source_position", None)
+        if _is_grouped:
+            for _g in defs:
+                if isinstance(_g, dict):
+                    for _d in (_g.get("definitions") or []):
+                        _promote_source_position(_d)
+                        if isinstance(_d, dict):
+                            for _drop in ("pattern", "normalized_concept", "context_before", "context_after"):
+                                _d.pop(_drop, None)
+        else:
+            for _d in defs:
+                _promote_source_position(_d)
+                if isinstance(_d, dict):
+                    for _drop in ("pattern", "normalized_concept", "context_before", "context_after"):
+                        _d.pop(_drop, None)
         mappings = _list(data.get("concept_definition_mappings") or data.get("mappings")) if data else []
         if not mappings:
             mappings = [{
@@ -673,7 +699,11 @@ def _split_clauses(text: str) -> list:
         # 手工同步（2026-11-07：by 前无逗号的 "addresses X by employing Y" 拆分）
         r"|\s(?=by\s+(?:employing|using|adopting|applying|introducing|combining|"
         r"leveraging|utilizing|incorporating|integrating|designing|developing|"
-        r"training|proposing)\b)")
+        r"training|proposing)\b)"
+        # "and finds/shows/discovers that"发现声明边界（2026-11-30 用户实测：
+        # "This study compares X and finds that Y"无逗号——一个不可分小句
+        # 被赢家通吃。在 "and finds that" 前切分允许目的/结果分属不同语步）
+        r"|\s(?=and\s+(?:finds?|discovers?|shows?|reveals?|demonstrates?)\s+that\b)")
     spans = []
     start = 0
     for m in _CLAUSE_BOUNDARY_RE.finditer(text):
@@ -976,6 +1006,37 @@ def _moves(raw: Any, tool_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     if tool_id in {"zh-abstract-move", "en-abstract-move"} and document.get("abstract"):
         document["abstract"] = strip_non_move_artifacts(str(document["abstract"]))
         _align_moves_to_clauses(moves, str(document["abstract"]))
+        # 实验结果句从 Methods 归位到 Results（2026-11-30 用户实测：小句对齐后
+        # "Experiments on X show Y" 句仍留在 Methods——引擎 F2 规则拆出的
+        # Results 是非连续拼接文本，归一化层 locate 失败后该小句无主、就近
+        # 落回 Methods。这里在最终文本上做确定性搬迁兜底）
+        if tool_id == "en-abstract-move":
+            _mv_methods = next((m for m in moves if m.get("label") == "方法"), None)
+            _mv_results = next((m for m in moves if m.get("label") == "结果"), None)
+            if _mv_methods and _mv_results and _mv_methods.get("text"):
+                import re as _re_exp
+                _exp_start = _re_exp.compile(
+                    r"^(?:Experiments?|Experimental results?|Results?|Evaluations?|Ablations?|Benchmark)",
+                    _re_exp.IGNORECASE)
+                _demo_verb = _re_exp.compile(
+                    r"\b(?:show|demonstrate|demonstrates|reveal|reveals|achieve|achieves|"
+                    r"outperform|outperforms|improve|improves)\b", _re_exp.IGNORECASE)
+                _sents = _re_exp.split(r"(?<=[.!?])\s+", _mv_methods["text"])
+                _moved_exp = [s.strip() for s in _sents
+                              if _exp_start.match(s.strip()) and _demo_verb.search(s)]
+                if _moved_exp:
+                    _kept_exp = [s.strip() for s in _sents
+                                 if not (_exp_start.match(s.strip()) and _demo_verb.search(s))]
+                    _mv_methods["text"] = " ".join(s for s in _kept_exp if s)
+                    _existing = (_mv_results.get("text") or "").strip()
+                    _mv_results["text"] = (_existing + " " if _existing else "") + " ".join(_moved_exp)
+                    # 位置覆盖更新：Methods 取首句位置（非连续时归一化层多段拼接兜底）
+                    if _mv_methods["text"]:
+                        _s2, _e2 = _move_char_range(str(document["abstract"]), _mv_methods["text"])
+                        if _s2 is not None:
+                            _mv_methods["start"], _mv_methods["end"] = _s2, _e2
+                    else:
+                        _mv_methods["start"] = _mv_methods["end"] = None
     result = {
         **data,
         "document": document,
@@ -1030,12 +1091,14 @@ def _domain_classification(raw: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
     data = raw if isinstance(raw, dict) else {}
 
     # 1. document — 从 payload 取真实输入
+    # language 按输入文本实际语言判定（2026-11-30 修复：此前恒 null）
+    _doc_text = str(payload.get("text") or payload.get("abstract") or "")
     document = {
         "document_id": None,
         "title": str(payload.get("title") or ""),
-        "abstract": str(payload.get("abstract") or ""),
+        "abstract": str(payload.get("abstract") or payload.get("text") or "")[:300000],
         "keywords": [str(k) for k in _list(payload.get("keywords")) if k],
-        "language": None,
+        "language": _detect_language(_doc_text),
         "source_file": payload.get("file_name"),
     }
 

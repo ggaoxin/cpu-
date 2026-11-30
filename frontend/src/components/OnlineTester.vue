@@ -294,7 +294,9 @@ function removeFileCitationCard(fileId: string, cardId: number) {
 // 输入侧解析 20 条 vs 输出侧合并后 7 条对不上）；marker 用于展示与提交，
 // subSpan 为整句去标记后的语义片段。
 function splitSentenceByMarkers(sentence: string): Array<{ marker: string; subSpan: string }> {
-  const markerRe = /[\[［]\d+(?:\s*[,，\-–~]\s*\d+)*[\]］]/g
+  // [1-9]\d* 排除 0（2026-11-30 用户实测 19.pdf：数学区间 [0, 1] 被前端误判
+  // 为引文标记 [0][1] 直接发卡片给后端，绕过后端正则修复——前后端口径必须一致）
+  const markerRe = /[\[［][1-9]\d*(?:\s*[,，\-–~]\s*[1-9]\d*)*[\]］]/g
   const matches = Array.from(sentence.matchAll(markerRe))
   if (!matches.length) return []
   // 子句分段（记录起止位置）：引用标记归属其起点所在的子句段；
@@ -360,7 +362,14 @@ function autoExtractCitationFromText(rawText: string) {
   }
   const extracted = extractCitationCardsFrom(text)
   citationExtractedCount.value = extracted.length
-  if (!extracted.length) return
+  // 新文本提取为 0 卡（作者-年份式引用等无 [n] 数字标记）也必须清空旧卡——
+  // 2026-12-01 用户实测：18.pdf 的数字标记卡片残留到 19.pdf 的提交，结果变成
+  // 「题目=19、引用句=18」的混合体（旧卡配新文的错位提交）
+  if (!extracted.length) {
+    citationCards.splice(0, citationCards.length)
+    citationCardsAuto = false
+    return
+  }
   citationCards.splice(0, citationCards.length, ...extracted)
   citationCardsAuto = true
 }
@@ -1021,6 +1030,21 @@ watch(mode, (next, previous) => {
   // 领域回到"自动识别"默认——切换后旧领域残留会随请求静默带入，
   // 用户以为按新输入自动判定，实际仍按旧领域执行
   if (next !== previous && props.toolId === 'domain-ner') form.domain = '自动识别'
+  // 切换输入模式即清空可选领域术语词典（2026-11-30 用户定稿）：zh-keyword
+  // 的用户词典是文本/文件模式独立配置的，切换后残留会随新请求静默生效。
+  // clearCustomDictionary 清的是真正生效的三项（名称/术语/文件，进 custom_dictionary
+  // 载荷）；selectedDictionaryId/dictionaryMode 已无 UI 消费，重置仅为兜底
+  if (next !== previous && props.toolId === 'zh-keyword') {
+    clearCustomDictionary()
+    selectedDictionaryId.value = ''
+    dictionaryMode.value = 'custom'
+  }
+  // 切换输入模式即清空响应结果（2026-11-30 用户定稿）：旧结果残留让用户
+  // 误以为新输入已执行完毕
+  if (next !== previous) {
+    result.value = null
+    requestError.value = ''
+  }
   // 切走即清空原输入方式的输入（2026-10-18 用户定稿，适用于全部功能点）：
   // 输入方式互切后旧输入残留，切回时内容还在，容易误以为已带入或误提交。
   // 文本类清正文/题目；文件类清已传文件（含预解析结果）；数据库选择类清选中项
@@ -1057,8 +1081,14 @@ watch(mode, (next, previous) => {
     addCitationBatchItem()
   }
   if (next === 'batch-text' && props.toolId === 'structured-review' && docs.length === 0) {
-    addDoc()
-    addDoc()
+    // 预填同一研究方向（类簇）的示例文献（2026-11-29 用户定稿：批量文本与
+    // 指定文献集都是"同一个类簇的多篇文献"写综述，示例须体现这一点）
+    const demoDocs = [
+      { title: '钙钛矿界面钝化策略', text: '钙钛矿太阳能电池的效率提升是光伏领域的重要方向。本文针对钙钛矿薄膜热降解问题，采用界面钝化策略，引入有机配体抑制离子迁移。实验结果表明器件在85℃老化条件下T80寿命提升至1200小时，效率保持率超过90%。' },
+      { title: '钙钛矿缺陷钝化技术', text: '钙钛矿电池的长期稳定性制约产业化发展。本文发展缺陷钝化技术，利用有机盐分子处理薄膜表面。实验表明开路电压提升至1.2V，光电转换效率达到25.8%，为产业化提供了技术支撑。' },
+      { title: '钙钛矿组件封装稳定性', text: '钙钛矿组件的户外稳定性是产业化的关键挑战。本文研究封装材料对水氧阻隔的影响，提出复合封装方案。湿热老化1000小时后效率保持90%，展示了良好的商业应用前景。' },
+    ]
+    demoDocs.forEach(d => { docs.push({ id: `DOC${String(docs.length + 1).padStart(3, '0')}`, title: d.title, authors: '', institutions: '', publication_date: '', source: '', keywords: '', text: d.text }) })
   }
   if (next === 'batch-text' && props.toolId === 'deep-cluster' && docs.length === 0) {
     addDoc(); addDoc(); addDoc(); addDoc()

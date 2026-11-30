@@ -3034,3 +3034,90 @@ body.v663-fund-move-active .fund-move-label-badge-v663 {
     font-size: 12px !important;
   }
 }
+
+/* 概念定义表格：固定列宽 + 单元格内换行（2026-11-30 两轮合并去重收口：
+   auto 布局下 col 宽度无效，长概念词/定义句把列撑爆跨表格溢出；fixed 后
+   列宽严格按 colgroup 百分比（renderer 内 6/12/17/41/13/11），配合
+   break-word 在列内换行。概念词徽章本身的可换行见下方徽章块——
+   徽章换行效果以该块为准） */
+.definition-result-table {
+  table-layout: fixed;
+  width: 100%;
+}
+.definition-result-table th,
+.definition-result-table td {
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+.definition-result-table td:nth-child(4) { /* 概念定义句长文本 */
+  line-height: 1.6;
+}
+
+/* 概念词徽章允许内部换行（2026-11-30 用户实测截图收尾：fixed 布局下单元格
+   文本已换行，但原型 .definition-concept-badge（prototype.generated.css）的
+   white-space:nowrap + inline-flex 使徽章成为不可断行的原子行内盒——长概念词
+   如 "Multi-Group Policy Optimization (MUPO)" 整体超宽，横向溢出压到右侧
+   "概念定义句"列文字上。放开徽章内部换行：长概念词在徽章内折行显示；
+   短徽章（acc@k 等）仍单行胶囊，外观不变 */
+.definition-result-table .definition-concept-badge {
+  white-space: normal;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  flex-wrap: wrap;            /* 概念词含 $公式$ 混排时多个子项也能折行 */
+  max-width: 100%;            /* 钳制在概念词单元格内，不再越过列边界 */
+  line-height: 1.5;           /* 多行时行距可读 */
+}
+
+/* NER 结果/映射表 table-layout:fixed（2026-11-30 用户反馈同概念定义表：长英文
+   实体名 "Multi-Group Policy Optimization (MUPO)" 与整句语境片段把表格撑爆、
+   长文溢出弹窗右缘——auto 布局下 colgroup 百分比无效）。fixed 后列宽严格按
+   colgroup 百分比，长文在列内换行；三 NER 变体 + 映射表统一收口 */
+.ner-results-table,
+.research-ner-results-table,
+.domain-research-results-table,
+.ner-mapping-table,
+.research-ner-mapping-table,
+.domain-research-mapping-table {
+  table-layout: fixed;
+  width: 100%;
+}
+.ner-results-table th,
+.ner-results-table td,
+.research-ner-results-table th,
+.research-ner-results-table td,
+.domain-research-results-table th,
+.domain-research-results-table td,
+.ner-mapping-table th,
+.ner-mapping-table td,
+.research-ner-mapping-table th,
+.research-ner-mapping-table td,
+.domain-research-mapping-table th,
+.domain-research-mapping-table td,
+.ner-entity-text,
+.research-ner-entity-text,
+.domain-research-entity-text {
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+/* NER 详情展开行的关联上下文（长英文句在格内换行，不撑宽） */
+.ner-detail-value,
+.research-ner-detail-value,
+.domain-research-detail-value {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+/* 专业领域 NER 领域标签徽章允许换行（2026-11-30 用户确认收口：与概念定义徽章
+   同款问题——原型层 .domain-research-domain-badge 与 .domain-research-type-badge
+   共用一条 inline-flex + white-space:nowrap 规则，fixed 布局下超长领域名整体
+   不可折行，横向溢出压到右侧"实体类型"列。类型徽章内容是短枚举词（疾病/
+   药品/检查…）不需要动，仅放开领域徽章；短领域名仍单行胶囊，外观不变） */
+.domain-research-results-table .domain-research-domain-badge {
+  white-space: normal;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  flex-wrap: wrap;            /* 徽章内多子项（混排文本）也能折行 */
+  max-width: 100%;            /* 钳制在领域标签单元格内 */
+  line-height: 1.5;
+}

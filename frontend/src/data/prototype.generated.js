@@ -6044,8 +6044,8 @@ export const tools = {
         scenarios: "领域综述编写、技术趋势分析、科研证据检索",
         endpoint: "/api/v1/review/structured",
         params: [["documents","array",true,"科技文献集"],["topic","string",false,"研究主题或关键词"],["language","string",false,"zh/en/auto"],["enable_traceability","boolean",false,"是否启用证据溯源"]],
-        payload: { topic: "多变量时间序列分析", documents: [{ id: "doc_001", abstract: "……" },{ id: "doc_002", abstract: "……" }], language: "zh", enable_traceability: true },
-        response: { code: 200, message: "success", data: { tree: [{ research_question: "如何建模跨变量依赖？", methods: [{ method: "图神经网络", progresses: [{ summary: "通过动态邻接建模提升预测性能", source_ids: ["doc_001"] }] }] }], traceability: true } }
+        payload: { topic_or_keywords: "钙钛矿太阳能电池稳定性研究", document_set: [{ document_id: "DOC001", title: "钙钛矿界面钝化策略", text: "钙钛矿太阳能电池的效率提升是光伏领域的重要方向。本文针对钙钛矿薄膜热降解问题，采用界面钝化策略，引入有机配体抑制离子迁移。实验结果表明器件在85℃老化条件下T80寿命提升至1200小时。" },{ document_id: "DOC002", title: "钙钛矿缺陷钝化技术", text: "钙钛矿电池的长期稳定性制约产业化发展。本文发展缺陷钝化技术，利用有机盐分子处理薄膜表面。实验表明开路电压提升至1.2V，光电转换效率达到25.8%。" },{ document_id: "DOC003", title: "钙钛矿组件封装稳定性", text: "钙钛矿组件的户外稳定性是产业化的关键挑战。本文研究封装材料对水氧阻隔的影响，提出复合封装方案。湿热老化1000小时后效率保持90%。" }], document_metadata: [{ document_id: "DOC001", title: "钙钛矿界面钝化策略" },{ document_id: "DOC002", title: "钙钛矿缺陷钝化技术" },{ document_id: "DOC003", title: "钙钛矿组件封装稳定性" }] },
+        response: { code: 200, message: "success", data: { tree: [{ research_question: "如何提升钙钛矿电池的长期稳定性？", methods: [{ method: "界面钝化策略", progress: [{ summary: "T80寿命提升至1200小时，效率保持率超过90%", conclusion: "界面钝化是提升钙钛矿稳定性的有效途径", source_ids: ["DOC001"] }] }] }], cluster_induction_results: { cluster_count: 1 } } }
       }
     }
 

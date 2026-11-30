@@ -43,7 +43,7 @@ DOMAIN_CODE_MAP = {
 # ------------------------------------------------------------------ #
 # 引用句识别文本模式自动派生：文献文本 + 参考文献条目 → 引用句上下文 + 被引元数据
 # ------------------------------------------------------------------ #
-_CITE_MARKER_RE = re.compile(r"\[(\d+(?:\s*[,，\-–~]\s*\d+)*)\]")
+_CITE_MARKER_RE = re.compile(r"\[([1-9]\d*(?:\s*[,，\-–~]\s*[1-9]\d*)*)\]")
 # 短编号标题整行（"0 引 言"/"1 绪论"）：数字+空格+短中文、无标点，
 # PyMuPDF 硬换行下若不识别会粘连进正文句首
 _SHORT_HEADING_RE = re.compile(r"\d{1,2}(?:\.\d{1,2}){0,2}\s+[一-鿿][一-鿿\s]{1,11}")
@@ -198,7 +198,12 @@ def _is_table_or_formula_line(sent: str) -> bool:
         return True
     if len(re.findall(r"[\]］]\d", s)) >= 2:
         return True
-    if re.search(r"\\mathrm|\\left\s*\[|\\right\s*\]|\$\{", sent):
+    if re.search(r"\\mathrm|\\left\s*\[|\\right\s*\]|\$\{|\\mathbf|\\frac|\\text|\\Delta", sent):
+        return True
+    # ⑦ 公式/算法块黏连残渣（2026-12-01 用户实测 19.pdf："7 5 , 1 }
+    # 1duetoitshigherUCTscore);(2)Expansion:applydiffusionLLMdenoising…"）：
+    # 花括号 + 词内大小写黏连 ≥2 处（正文英文不会在同一词内变大小写）
+    if ("}" in s or "{" in s) and len(re.findall(r"[a-z][A-Z]", s)) >= 2:
         return True
     if re.search(r"一一", s) and re.search(r"[\[［]\s*\d", s):
         return True
@@ -209,6 +214,14 @@ def _is_table_or_formula_line(sent: str) -> bool:
         return True
     # ⑥ 表头英文黏连（MinerU 去空格拼接列头）："ModelDescription""Key featuresData"
     return bool(re.search(r"(?:Model|Method|Dataset|Approach|Framework)(?:Description|Features|Data|Used)", s))
+
+
+# 枚举守卫用：圆括号数字组的前置枚举语境（冒号/逗号/分号或 and/or 结尾）
+_ENUM_PREV_RE = re.compile(r"(?:[:,;，；]\s*|(?:and|or|以及|和)\s*)$")
+# 公式/图表/章节编号守卫用："Eq. (5)"/"Figure (3)" 的前置编号指引词
+_EQREF_PREV_RE = re.compile(
+    r"(?:Eq|Eqs|Equation|Fig|Figs|Figure|Table|Tab|Step|Algorithm|Section|Sec|Chapter)\.?\s*$",
+    re.IGNORECASE)
 
 
 def _extract_citation_contexts(document_text: str, limit: int = 30) -> list:
@@ -245,8 +258,10 @@ def _extract_citation_contexts(document_text: str, limit: int = 30) -> list:
     # 王五（2021）——中文文献常用形态
     zh_author_year_re = re.compile(
         r"[一-鿿]{2,6}等?\s*[\(（]\s*(?:19|20)\d{2}\s*[\)）]")
-    # 句中圆括号数字组（非 4 位年份；限制句中位置防公式引用误报）
-    paren_num_re = re.compile(r"\(\s*\d{1,3}(?:\s*[,;，]\s*\d{1,3})*\s*\)")
+    # 句中圆括号数字组（非 4 位年份；限制句中位置防公式引用误报）。
+    # 编号从 1 起（2026-12-01 用户实测 19.pdf："t∈(0,1)" 数学区间被误判引用——
+    # 引用编号无 0，0 起点的圆括号数字组一律不认）
+    paren_num_re = re.compile(r"\(\s*[1-9]\d{0,2}(?:\s*[,;，]\s*[1-9]\d{0,2})*\s*\)")
     sentences = _split_sentences_for_citation(document_text)
     contexts = []
     for i, sent in enumerate(sentences):
@@ -269,10 +284,30 @@ def _extract_citation_contexts(document_text: str, limit: int = 30) -> list:
                 nums, marker_text, citation_markers = [], ay.group(), [ay.group()]
             else:
                 pn = None
-                for m in paren_num_re.finditer(sent):
-                    if m.start() >= 25:   # 句首圆括号数字多为公式/图表引用，不判
-                        pn = m
-                        break
+                # 公式/图表/章节编号引用守卫（2026-12-01 用户实测 19.pdf）：
+                # "Eq. (5)" 指公式编号、"Figure (3)" 指图号——前置 Eq/Equation/
+                # Fig/Figure/Table/Step/Algorithm/Section 的圆括号数字不是文献引用
+                _pgroups = [
+                    m for m in paren_num_re.finditer(sent)
+                    if m.start() >= 25   # 句首圆括号数字多为公式/图表引用，不判
+                    and not _EQREF_PREV_RE.search(sent[max(0, m.start() - 14):m.start()])
+                ]
+                # 行内枚举守卫（2026-12-01 用户实测 19.pdf）："advantages: (1) the
+                # ability …, and (2) an iterative …" 的行内枚举不是引用——
+                # ① 句中 ≥2 个圆括号数字组、编号全部 ≤20 且含 1 → 枚举组；
+                # ② 单组小编号（≤3）且前置冒号/逗号/分号或 and/or、后接小写词
+                #   → 枚举开头（"(1) the ability"），真引用 "(12) showed" 前置是
+                #   正文词不命中
+                _pnums = [int(x) for m in _pgroups for x in re.findall(r"\d+", m.group())]
+                _is_enum = (
+                    len(_pgroups) >= 2 and _pnums and all(n <= 20 for n in _pnums) and 1 in _pnums
+                ) or (
+                    len(_pgroups) == 1 and _pnums and all(n <= 3 for n in _pnums)
+                    and _ENUM_PREV_RE.search(sent[max(0, _pgroups[0].start() - 12):_pgroups[0].start()])
+                    and re.match(r"\s+[a-z]", sent[_pgroups[0].end():])
+                )
+                if not _is_enum and _pgroups:
+                    pn = _pgroups[0]   # 句首圆括号数字多为公式/图表引用，不判（上方 ≥25 过滤）
                 if not pn:
                     continue
                 nums, marker_text, citation_markers = [], pn.group(), [pn.group()]
@@ -2260,7 +2295,7 @@ class ToolIntegrationService:
             if minimum_length < 1 or maximum_length < minimum_length or maximum_length > 100:
                 return "标签长度必须满足 1 ≤ label_length_min ≤ label_length_max ≤ 100"
         # domain-classify 领域不再必填（2026-09-16 用户定调：删除手选下拉，
-        # 留空由引擎 LLM 自动判断，判断范围固定在 32 个专业领域内）
+        # 留空由引擎 LLM 自动判断，判断范围固定在 34 个专业领域内）
         for field in REQUIRED_RESOURCE_FIELDS.get(contract.tool_id, ()):
             descriptor = payload.get(field)
             # 内置模式（2026-09-06 定调）：不提交该资源字段 = 使用系统预置资源，
