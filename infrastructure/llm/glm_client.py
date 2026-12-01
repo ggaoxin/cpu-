@@ -10,7 +10,6 @@ import logging
 import re
 from typing import Any, Dict, Optional
 
-import httpx
 import openai
 from openai import OpenAI
 
@@ -30,7 +29,12 @@ class GLMClient:
         self._client = OpenAI(
             api_key=api_key,
             base_url=settings.GLM_BASE_URL,
-            timeout=httpx.Timeout(60.0, connect=settings.GLM_CONNECT_TIMEOUT_SECONDS),
+            # timeout 用元组（connect, read, write, pool）而非 httpx.Timeout 对象：
+            # 新版 openai SDK 的 HTTP 层已切换为后继包 httpx2，其客户端只接受
+            # number/None/tuple/httpx2.Timeout——传 httpx.Timeout 在严格校验的
+            # httpx2 版本上直接 TypeError（2026-11-30 CI run#82 六个测试文件
+            # 收集失败 exit 2 的根因）。元组对 httpx 与 httpx2 双兼容
+            timeout=(settings.GLM_CONNECT_TIMEOUT_SECONDS, 60.0, 60.0, 60.0),
             max_retries=0,  # 不重试：个别摘要会让 GLM 长时挂起，重试只加倍等待
         )
         self.model = settings.GLM_MODEL
@@ -78,9 +82,10 @@ class GLMClient:
         if timeout is not None:
             # Keep the task-specific read timeout while failing fast when the
             # configured GLM endpoint itself cannot be reached.
-            kwargs["timeout"] = httpx.Timeout(
-                timeout,
-                connect=min(settings.GLM_CONNECT_TIMEOUT_SECONDS, timeout),
+            # 同上：元组而非 httpx.Timeout（httpx2 客户端类型校验）
+            kwargs["timeout"] = (
+                min(settings.GLM_CONNECT_TIMEOUT_SECONDS, timeout),
+                timeout, timeout, timeout,
             )
         if max_tokens is not None:
             kwargs["max_tokens"] = max_tokens
