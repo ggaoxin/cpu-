@@ -679,6 +679,30 @@ def _locate_spliced_move(abstract: str, spliced_text: str) -> tuple:
 _CLAUSE_BOUNDARY_RE = None
 
 
+def _first_locatable_clause_range(abstract: str, text: str):
+    """小句级兜底定位：拼接语步文本按小句切分，返回首个可在原文定位的小句区间。
+
+    句内挖段拼接（"鉴于此，本文将X聚类分析，" + "提出了…方法。"——句子3挖掉
+    中段）与跨句拼段（句子3的中段小句 + 句子4~8）都不过句级切分这一关，
+    _locate_spliced_move 按句切只有 1 段而失败。改按小句（逗号/分号）切分
+    逐段定位，取首段区间（与多段语步"位置取首段"的既有约定一致）。
+    一段都定位不到返回 None。
+    """
+    if not abstract or not text:
+        return None
+    # 两轮：先找 ≥6 字的实义小句（"鉴于此，"/"首先，"类 ≤5 字标记小句代表性差），
+    # 全都定位不到再放宽到任意可定位小句
+    for _min_len in (6, 1):
+        for _s, _e in _split_clauses(text):
+            _clause = text[_s:_e]
+            if len(_clause.strip()) < _min_len:
+                continue
+            st, en = _move_char_range(abstract, _clause)
+            if st is not None:
+                return st, en
+    return None
+
+
 def _split_clauses(text: str) -> list:
     """按句读标点（。！？；，：等）把原文切成小句，返回 [(start, end)]，含标点。
 
@@ -1037,6 +1061,15 @@ def _moves(raw: Any, tool_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
                             _mv_methods["start"], _mv_methods["end"] = _s2, _e2
                     else:
                         _mv_methods["start"] = _mv_methods["end"] = None
+        # 非空语步位置兜底（2026-12-01 用户定稿：有文本的语步必须返回字符区间，
+        # 句序号不能作为唯一定位）：句内挖段/跨句拼段语步句级定位失败时按小句
+        # 兜底取首段区间；文本保持原样不被改写（前端另有多段区间展示）
+        for _mv in moves:
+            if _mv.get("text") and (_mv.get("start") is None or _mv.get("end") is None):
+                _range = _first_locatable_clause_range(
+                    str(document["abstract"]), str(_mv["text"]))
+                if _range is not None:
+                    _mv["start"], _mv["end"] = _range
     result = {
         **data,
         "document": document,

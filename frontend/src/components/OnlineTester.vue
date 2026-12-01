@@ -1939,10 +1939,16 @@ async function run() {
     const message = error instanceof ApiRequestError
       ? error.message
       : error instanceof Error ? error.message : '接口请求失败，请检查 FastAPI 服务和网络连接。'
-    // 顶部小弹窗呈现（2026-11-07 用户定稿）：与"网络中断"同款 toast 样式，
-    // 不进响应结果面板——面板保持"等待测试执行..."占位，可直接重试
+    // 顶部小弹窗呈现（2026-11-07 用户定稿）：与"网络中断"同款 toast 样式
+    // ——但 toast 数秒自动消失（2026-12-01 用户实测语言不匹配 42201：切去
+    // 看后端日志再回来弹窗已闪过，以为没有任何提醒）。业务错误（4xx/5xx
+    // 且非本地 408 超时）补一道持久显示：响应结果面板内常驻错误文案，
+    // 随时回看；网络类瞬时错误维持原口径——面板保持占位可直接重试
     showToast(`在线测试失败：${message}`)
-    requestError.value = ''
+    requestError.value = (error instanceof ApiRequestError
+      && error.status >= 400 && error.status !== 408)
+      ? `测试失败：${message}`
+      : ''
   } finally {
     running.value = false
     runProgress.value = null

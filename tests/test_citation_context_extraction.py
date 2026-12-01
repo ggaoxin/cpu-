@@ -62,3 +62,57 @@ def test_equation_reference_paren_is_not_citation():
     # 真圆括号数字引用不受影响（前置是正文词）
     ctx = _extract_citation_contexts(_TP_PAREN_NUM)
     assert ctx and ctx[0]["citation_marker"] == "(12, 15)"
+
+
+def test_reference_list_not_extracted_as_citations():
+    """2026-12-01 用户实测余洪涛篇：参考文献条目行 "[2]魏宁.高校数字化校园建设
+    与大学流程再造[J].教育现代化,2017,4(38)." 以 [n] 开头命中标记正则被当
+    引用句抽出。两道防线：① 分句前截断参考文献标题之后的整段；② 条目形态
+    行（[n] 开头 + [J]/[D]/[M]/[C] 或 "期刊,年份"）过滤。正文引用句保留。"""
+    doc = ("大数据赋能高校体育场馆智慧化建设已成为重要趋势。魏宁[2]指出高校数字化"
+           "校园建设需要流程再造支撑。有研究认为5G技术能够纾解体育赛事供需矛盾[3]。\n"
+           "参考文献\n"
+           "[1]张三.试论智慧体育发展[J].体育科学,2020,40(2):1-10.\n"
+           "[2]魏宁.高校数字化校园建设与大学流程再造[J].教育现代化,2017,4(38).\n"
+           "[3]朱凯迪,陈涛.5G纾解体育赛事供需矛盾的价值及策略[J]. 体育文化导刊,2023(8).")
+    ctx = _extract_citation_contexts(doc)
+    sents = [c["citation_sentence"] for c in ctx]
+    assert len(ctx) == 2
+    assert any("魏宁[2]指出" in s for s in sents)
+    assert any("供需矛盾[3]" in s for s in sents)
+    assert all("教育现代化" not in s and "体育文化导刊" not in s and "体育科学" not in s for s in sents)
+    # 英文 References 标题同款截断
+    doc_en = ("Prior work shows promise[5]. We build on this idea.\nReferences\n"
+              "[1] Smith et al. A study[J]. Journal, 2019.")
+    ctx_en = _extract_citation_contexts(doc_en)
+    assert len(ctx_en) == 1 and "Prior work" in ctx_en[0]["citation_sentence"]
+    # 标题没截干净的散落条目行（条目形态防线）
+    doc3 = "正文引用[1]一句。 [9]李四.某学位论文[D].某大学,2021. 又一句正文[2]引用。"
+    ctx3 = _extract_citation_contexts(doc3)
+    assert all("学位论文" not in c["citation_sentence"] for c in ctx3)
+
+
+def test_llm_fallback_filters_reference_entries():
+    """2026-12-01 用户实测余洪涛篇（深层链路）：正则零命中落到 LLM 兜底
+    _llm_extract_citations_fallback 后，分块全文扫描把参考文献条目当引用句
+    摘出（兜底此前无 ②b 过滤）。桩 LLM 模拟幻觉返回条目——截断+条目过滤
+    双防线后应只剩正文引用句。"""
+    from application.service.semantic_service import SemanticApplicationService
+    from infrastructure.rule_engine.rule_loader import rule_loader
+
+    class StubGLM:
+        def chat_json(self, sysp, userp, **kw):
+            return {"data": {"results": [
+                {"sentence": "[2]魏宁.高校数字化校园建设与大学流程再造[J].教育现代化,2017,4(38)."},
+                {"sentence": "[3]朱凯迪,陈涛.5G纾解体育赛事供需矛盾的价值及策略[J]. 体育文化导刊,2023(8)."},
+                {"sentence": "魏宁[2]指出高校数字化校园建设需要流程再造支撑。"},
+            ]}}
+
+    svc = SemanticApplicationService(glm=StubGLM(), rule_loader=rule_loader)
+    text = ("大数据赋能高校体育场馆智慧化建设已成为趋势。高校需要秉持以人为本的原则"
+            "进行系统规划，释放数据价值。\n\n## 参考文献：\n\n"
+            "[1]刘展志,曾子芮.数字化赋能高校体育场馆管理:理论框架与实践路径[J].运动精品,2025,44(3).\n\n"
+            "[2]魏宁.高校数字化校园建设与大学流程再造[J].教育现代化,2017,4(38).\n\n"
+            "[3]朱凯迪,陈涛.5G纾解体育赛事供需矛盾的价值及策略[J]. 体育文化导刊,2023(8).")
+    out = svc._llm_extract_citations_fallback(text)
+    assert len(out) == 1 and "魏宁[2]指出" in out[0]["sentence"]

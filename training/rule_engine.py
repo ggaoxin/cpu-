@@ -278,44 +278,79 @@ def relocate_fragment_tails(spans: Dict[str, str], abstract: str) -> tuple:
             spans["研究目的"] = "".join(moved_bg)
             notes.append("背景段尾部宣言小句按口径改判研究目的")
 
-    # G: 目的段头部数据获取小句 → 并回研究方法（2026-11-30 用户定稿口径：
-    # "从数据库/数据集获取数据"是方法步骤（怎么做），不是研究目的（做什么）。
-    # LLM 常把 "本文从 PEER 数据库选取地震动记录，" 拆给目的——须并回方法
-    # 头部；目的腾空后若方法段尾部有"形成X方法"贡献宣言则由 D 接管拆出）
+    # G: 目的段头部方法动作小句 → 并回研究方法（2026-11-30/12-01 用户定稿口径：
+    # "从数据库获取数据"与"将X进行聚类分析"都是方法步骤（怎么做），不是研究
+    # 目的（做什么）。两类头部小句：① 数据获取（本文从X数据库选取/获取…）；
+    # ② 处理动作（本文/研究/文章 将/对/把 X … 进行聚类/分析/融合…）。头部前有
+    # ≤6 字衔接标记小句（鉴于此/为此/因此…）时随动作小句一并搬迁）
     purpose_cl_g = _split_span_clauses(spans.get("研究目的") or "")
     if purpose_cl_g and (spans.get("研究方法") or "").strip():
-        head_g = purpose_cl_g[0].strip()
         _acq_head_re = re.compile(
-            r"^(?:本文|本研究|本课题|本工作|该研究|笔者|我们)"
+            r"^(?:本文|本研究|本课题|本工作|该研究|笔者|我们|文章|论文)"
             r"|^研究(?!对象|内容|方法|结果|结论|表明|显示|发现|领域|范围|团队|者|生)")
         _acq_data_re = re.compile(r"数据库|数据集|语料库")
         _acq_verb_re = re.compile(r"获取|选取|收集|下载|提取|调取|筛选")
-        if (_acq_head_re.search(head_g) and _acq_data_re.search(head_g)
-                and _acq_verb_re.search(head_g)
-                and not _FRAG_THIRD_PARTY_RE.search(head_g)):
-            spans["研究目的"] = "".join(purpose_cl_g[1:])
-            spans["研究方法"] = "".join(_merge_by_doc_order(
-                _split_span_clauses(spans.get("研究方法") or ""), [head_g]))
-            notes.append("目的段头部数据获取小句按口径并回研究方法")
+        _act_prep_re = re.compile(r"(?:将|对|把)")
+        _act_verb_re = re.compile(
+            r"进行[^，。；]{0,15}?(?:分析|聚类|排序|分类|训练|评估|融合|挖掘|识别|预测|建模|优化|对比|验证|控制|管理)"
+            r"|(?:分析|聚类|排序|分类|训练|评估|融合|挖掘|识别|预测|建模|优化|构建|建立|设计|实施)")
+        _g_marker = re.compile(r"^(?:鉴于此|为此|因此|所以|于是|针对此|据此|基于此)")
+        _gi = 0
+        while (_gi < len(purpose_cl_g)
+               and len(re.sub(r"[，,。；\s]", "", purpose_cl_g[_gi])) <= 6
+               and _g_marker.match(purpose_cl_g[_gi].strip())):
+            _gi += 1
+        head_g = purpose_cl_g[_gi].strip() if _gi < len(purpose_cl_g) else ""
+        if head_g and _acq_head_re.search(head_g) and not _FRAG_THIRD_PARTY_RE.search(head_g):
+            _is_acq = bool(_acq_data_re.search(head_g) and _acq_verb_re.search(head_g))
+            _is_action = bool(_act_prep_re.search(head_g) and _act_verb_re.search(head_g))
+            if _is_acq or _is_action:
+                _moved_g = [c for c in purpose_cl_g[:_gi + 1]]
+                spans["研究目的"] = "".join(purpose_cl_g[_gi + 1:])
+                spans["研究方法"] = "".join(_merge_by_doc_order(
+                    _split_span_clauses(spans.get("研究方法") or ""), _moved_g))
+                notes.append("目的段头部方法动作小句按口径并回研究方法")
 
-    # D: 方法段尾部贡献宣言小句 → 研究目的（目的为空时，2026-11-30 用户实测：
-    # "本文从PEER数据库选取数据，先利用模糊聚类分析，再通过主成分分析排序，
-    # 形成自适应地震动记录推荐方法。"——LLM 有时拆出"形成X方法"为目的，
-    # 有时整句留在方法里导致目的空置。"形成/构建/提出X方法/框架/体系"是
-    # 论文的贡献宣言（目的是什么），不是方法步骤（怎么做））
-    if not (spans.get("研究目的") or "").strip():
-        method_cl_d = _split_span_clauses(spans.get("研究方法") or "")
-        if method_cl_d:
-            _tail_d = method_cl_d[-1].strip()
-            _decl_tail_re = re.compile(
-                r"(?:形成|构建|提出|建立|开发|设计)了?"
-                r"[^，。；]{0,40}(?:方法|框架|体系|系统|模型|策略|方案)")
-            if (_decl_tail_re.search(_tail_d)
-                    and not _FRAG_THIRD_PARTY_RE.search(_tail_d)
-                    and len(re.sub(r"[，,。\s]", "", _tail_d)) >= 6):
-                spans["研究方法"] = "".join(method_cl_d[:-1])
-                spans["研究目的"] = _tail_d
-                notes.append("方法段尾部贡献宣言小句按口径改判研究目的")
+    # G2: 目的段整段皆方法动作 → 整段并回研究方法（2026-12-01 用户实测蒲兴梅
+    # BOPPPS 篇：LLM 把 "文章对多源数据信息…进行融合,结合聚类分析与关联规则
+    # 体系,对数据挖掘与预测模型算法实施有效控制与管理。" 整段给目的——无主语
+    # 连续动作小句（结合/对…实施…）G 头部模式覆盖不到。判据：整段无任何真
+    # 目的标记（为了/旨在/探究/揭示/验证假设…）且每个小句都命中方法动词 →
+    # 整段搬迁，目的置空。真目的句（gold-2 "本研究探究…"）因含目的标记不触发）
+    _g2_purpose = (spans.get("研究目的") or "").strip()
+    if _g2_purpose:
+        _g2_aim_re = re.compile(
+            r"为了|旨在|以[期便达]|目的[是所在]|探究|探索|揭示|阐明|试图|力求|聚焦|致力于|回答.{0,12}问题|验证.{0,12}假设")
+        _g2_method_verb_re = re.compile(
+            r"结合|采用|利用|通过|基于|运用|构建|建立|设计|实施|融合|分析|聚类|排序|分类|评估|管理|控制|挖掘|训练|选取|获取|提取|筛选|提出|形成|开发|研制|对比|验证")
+        if (not _g2_aim_re.search(_g2_purpose)
+                and not _FRAG_THIRD_PARTY_RE.search(_g2_purpose)
+                and all(_g2_method_verb_re.search(c.strip())
+                        for c in _split_span_clauses(_g2_purpose) if c.strip())
+                and len(_split_span_clauses(_g2_purpose)) >= 1):
+            spans["研究方法"] = "".join(_merge_by_doc_order(
+                _split_span_clauses(spans.get("研究方法") or ""),
+                _split_span_clauses(_g2_purpose)))
+            spans["研究目的"] = ""
+            notes.append("目的段整段方法动作按口径并回研究方法")
+
+    # D'（2026-12-01 用户定稿，替代 D：提出/形成 X方法宣言 = 方法内容，不再
+    # 改判研究目的——与英文 F4「proposes 宣言归 Methods」口径对齐）：目的剩余
+    # 部分若整段纯为贡献宣言（"提出了一种…选取方法。"/"形成X模型。"），
+    # 并回研究方法，目的置空（目的留给 为了/旨在/探究 型真目的句）
+    _rem_d = (spans.get("研究目的") or "").strip()
+    if _rem_d and (spans.get("研究方法") or "").strip():
+        _decl_whole_re = re.compile(
+            r"^(?:鉴于此|为此|因此|据此|基于此)?[^，。；]{0,8}"
+            r"(?:提出|形成|构建|建立|开发|设计|研制)了?"
+            r"[^，。；]{0,60}(?:方法|框架|体系|系统|模型|策略|方案|机制)。?$")
+        if (_decl_whole_re.match(_rem_d)
+                and not _FRAG_THIRD_PARTY_RE.search(_rem_d)
+                and len(re.sub(r"[，,。\s]", "", _rem_d)) >= 6):
+            spans["研究方法"] = "".join(_merge_by_doc_order(
+                _split_span_clauses(spans.get("研究方法") or ""), [_rem_d]))
+            spans["研究目的"] = ""
+            notes.append("目的段提出宣言按口径并回研究方法")
 
     # E: 目的段含"运用X方法，旨在Y"反序融合 → 拆分（2026-11-30 用户实测：
     # "本研究运用文献资料法、逻辑分析法等研究方法，旨在探究…提高公共服务效能。"

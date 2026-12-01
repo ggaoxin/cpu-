@@ -262,11 +262,29 @@ def _extract_citation_contexts(document_text: str, limit: int = 30) -> list:
     # 编号从 1 起（2026-12-01 用户实测 19.pdf："t∈(0,1)" 数学区间被误判引用——
     # 引用编号无 0，0 起点的圆括号数字组一律不认）
     paren_num_re = re.compile(r"\(\s*[1-9]\d{0,2}(?:\s*[,;，]\s*[1-9]\d{0,2})*\s*\)")
+    # 文后参考文献区截断（2026-12-01 用户实测余洪涛篇：参考文献条目行
+    # "[2]魏宁.高校数字化校园建设与大学流程再造[J].教育现代化,2017,4(38)."
+    # 以 [n] 开头命中标记正则被当引用句抽出——参考文献条目不是正文引用句。
+    # 在分句前把参考文献标题之后的整段丢弃（中英文/分散空格/Markdown 标题
+    # 均覆盖））
+    m_ref = re.search(
+        r"(?:^|\n)[ \t#>*]*(?:参\s*考\s*文\s*献|文\s*后\s*参\s*考\s*文\s*献"
+        r"|References|REFERENCES|Bibliography)\s*[:：]?\s*(?:\n|$)",
+        document_text)
+    if m_ref:
+        document_text = document_text[:m_ref.start()]
+    # 参考文献条目行防线（标题没截干净的散落条目）：以 [n] 开头且含文献类型
+    # 标识 [J]/[D]/[M]/[C]/[N]/[G]/[EB/OL] 或 "期刊,年份" 形态 → 条目行不抽
+    _ref_entry_re = re.compile(
+        r"^\s*[\[［]\d{1,3}[\]］][^\n]{0,120}?"
+        r"(?:\[[JDMCNG]\]|\[EB/OL\]|,(?:19|20)\d{2}|，(?:19|20)\d{2})")
     sentences = _split_sentences_for_citation(document_text)
     contexts = []
     for i, sent in enumerate(sentences):
         if _is_table_or_formula_line(sent):
             continue  # 表格体/公式残留行不作为引用句（2026-10-20 socialbot 实测）
+        if _ref_entry_re.match(sent):
+            continue  # 参考文献条目行（2026-12-01 余洪涛篇实测）
         markers = _CITE_MARKER_RE.findall(sent)
         if markers:
             nums = []

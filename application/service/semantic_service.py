@@ -6073,9 +6073,24 @@ class SemanticApplicationService(ISemanticService):
         """
         if not text.strip():
             return []
+        import re as _re_fb
+        # 参考文献区截断 + 条目过滤（2026-12-01 用户实测余洪涛篇：正则零命中
+        # 落到本兜底后，LLM 分块扫描全文把文末参考文献条目
+        # "[2]魏宁.高校数字化校园建设与大学流程再造[J].教育现代化,2017,4(38)."
+        # 当引用句摘出——兜底输出此前没有 ②b 的确定性参考文献过滤（与
+        # _extract_citations 的 ref_re/②b 同款口径，双防线：截断省 token +
+        # 条目形态过滤兜 LLM 幻觉）
+        _ref_head = _re_fb.search(
+            r'(?:^|\n)\s*#{0,3}\s*(?:参考文献|References|REFERENCES|致谢|Acknowledg|附录|Appendix)[：:．.\s]*(?:\n|$)',
+            text)
+        if _ref_head:
+            text = text[:_ref_head.start()]
+        _ref_entry_fb = _re_fb.compile(
+            r'^\s*\[\d+(?:[-–,，]\d+)*\]\s*'
+            r'.*(?:\[[JMCDN]\]|\d{4}\s*[,，]\s*\d+\s*\(|\d{4}\s*[,，]\s*\(|\[J\]\[M\]\[C\])')
         sysp = ("你是学术引用句识别专家。从给定文本中找出所有引用他人研究成果的句子"
                 "（含文献编号标记、作者+年份、或明确提及他人工作的转述）。"
-                "逐字摘录原句，不得改写。只输出JSON："
+                "逐字摘录原句，不得改写。参考文献列表条目不是引用句，不得输出。只输出JSON："
                 '{"data":{"results":[{"sentence":"引用句原文"}]}}，无引用句输出空数组。')
         chunks = [text[i:i + 3000] for i in range(0, len(text), 2800)][:12]  # 上限 12 块
         from concurrent.futures import ThreadPoolExecutor
@@ -6106,6 +6121,8 @@ class SemanticApplicationService(ISemanticService):
                 sent = str(r.get("sentence") or "").strip()
                 if len(sent) < 8:
                     continue
+                if _ref_entry_fb.match(sent):
+                    continue  # 参考文献条目行（2026-12-01 余洪涛篇：LLM 幻觉兜底）
                 marker = ""
                 for _p in self._CITATION_PATTERNS:
                     _m = _p.search(sent)

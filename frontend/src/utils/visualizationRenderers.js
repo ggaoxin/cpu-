@@ -270,20 +270,31 @@ function renderAbstractMove(response, english = false) {
       //    "and finds that …" + "Experiments …" 两段不连续文本整段定位必失败，
       //    此前直接降级句序号"1、3"。按句末标点拆开逐段定位，全部命中则显示
       //    多段字符区间（相邻/重叠段合并）；任一段失败才降级句序号）
-      const pieces = text.split(/(?<=[.!?。！？])\s+/).map(s => s.trim())
-        .filter(s => s.replace(/[\s　]/g, '').length >= 2)
-      if (pieces.length >= 2) {
-        const ranges = pieces.map(locate)
-        if (ranges.every(Boolean)) {
-          const sorted = ranges.slice().sort((a, b) => a[0] - b[0])
-          const merged = []
-          for (const r of sorted) {
-            const last = merged[merged.length - 1]
-            if (last && r[0] <= last[1]) last[1] = Math.max(last[1], r[1])
-            else merged.push([r[0], r[1]])
-          }
-          return `字符 ${merged.map(r => `${r[0]}–${r[1]}`).join('、')}`
+      // 5. 小句级分段（2026-12-01 用户定稿：中文句内挖段拼接——"鉴于此，本文将X
+      //    聚类分析，"+"提出了…方法。"是同一句挖掉中段，句级切分只有 1 段仍失败。
+      //    句级失败后按小句（逗号/分号/冒号，半角逗号不切数字防小数）再拆，
+      //    全部命中显示多段区间；部分命中显示命中段；零命中才降级句序号）
+      const pieceSets = [
+        // 句级：全角句末标点直接切；ASCII 句点/!? 须后随空白或文末（防小数 92.3）
+        text.split(/(?<=[。！？])|(?<=[.!?])(?:\s+|$)/),
+        // 小句级：逗号/分号/冒号——全角直接切；半角逗号不切数字（防 3,400），
+        // 半角 ;: 须后随空白
+        text.split(/(?<=[。！？；，：])|(?<=[,])(?!\d)|(?<=[;:])(?=\s)/),
+      ]
+      for (const raw of pieceSets) {
+        const pieces = raw.map(s => s.trim())
+          .filter(s => s.replace(/[\s　]/g, '').length >= 2)
+        if (pieces.length < 2) continue
+        const ranges = pieces.map(locate).filter(Boolean)
+        if (!ranges.length) continue
+        const sorted = ranges.slice().sort((a, b) => a[0] - b[0])
+        const merged = []
+        for (const r of sorted) {
+          const last = merged[merged.length - 1]
+          if (last && r[0] <= last[1]) last[1] = Math.max(last[1], r[1])
+          else merged.push([r[0], r[1]])
         }
+        return `字符 ${merged.map(r => `${r[0]}–${r[1]}`).join('、')}`
       }
     }
     // 全部匹配失败：降级句子序号

@@ -191,8 +191,8 @@ def test_rule_g_keeps_purpose_empty_when_all_steps_are_methods():
 
 def test_rule_g_moves_data_acquisition_head_back_to_methods():
     """LLM 把「本文从 PEER 数据库选取地震动记录，」拆给目的时：头部小句并回
-    方法（G），目的腾空后「形成自适应地震动记录推荐方法」贡献宣言由 D 拆出
-    为目的——数据获取归方法、贡献宣言归目的。"""
+    方法（G）；目的腾空（2026-12-01 用户定稿：提出/形成X方法宣言=方法内容，
+    D' 口径——不再改判研究目的，与英文 F4 对齐），整句归方法。"""
     set_profile_by_code("mr_zh_abstract")
     spans = {
         "研究背景": "合理选取地震动记录是结构抗震分析的重要基础。传统方法通常依赖震级、距离和场地类别进行人工分组，难以客观描述记录之间的频谱差异。",
@@ -203,10 +203,11 @@ def test_rule_g_moves_data_acquisition_head_back_to_methods():
         "研究结论": "并为工程结构时程分析提供更可靠的输入。",
     }
     out, notes = relocate_fragment_tails(dict(spans), _ZH_ABSTRACT_EQ)
-    assert out["研究目的"] == "形成自适应地震动记录推荐方法。"
+    assert out["研究目的"] == ""
     assert out["研究方法"] == ("本文从 PEER 数据库选取地震动记录，先利用模糊聚类分析记录"
-                               "的震级与距离特征，再通过主成分分析对不同场地类别中的记录进行排序，")
-    assert any("数据获取小句" in n for n in notes)
+                               "的震级与距离特征，再通过主成分分析对不同场地类别中的记录进行排序，"
+                               "形成自适应地震动记录推荐方法。")
+    assert any("方法动作小句" in n for n in notes)
 
 
 def test_rule_g_silent_for_declaration_purposes():
@@ -277,9 +278,10 @@ def test_rule_c_extracts_steps_when_purpose_swallows_everything():
         "研究结论": "并为工程结构时程分析提供更可靠的输入。",
     }
     out, notes = relocate_fragment_tails(dict(spans), _ZH_ABSTRACT_EQ)
-    assert out["研究目的"] == "形成自适应地震动记录推荐方法。"
+    assert out["研究目的"] == ""
     assert out["研究方法"] == ("本文从 PEER 数据库选取地震动记录，先利用模糊聚类分析记录"
-                               "的震级与距离特征，再通过主成分分析对不同场地类别中的记录进行排序，")
+                               "的震级与距离特征，再通过主成分分析对不同场地类别中的记录进行排序，"
+                               "形成自适应地震动记录推荐方法。")
 
 
 def test_rule_g_junction_comma_restored_by_exit_repair():
@@ -298,7 +300,7 @@ def test_rule_g_junction_comma_restored_by_exit_repair():
     out, notes = relocate_fragment_tails(dict(spans), _ZH_ABSTRACT_EQ)
     assert "记录，先利用" in out["研究方法"]
     assert out["研究方法"] in _ZH_ABSTRACT_EQ  # 逐字可定位
-    assert out["研究目的"] == "形成自适应地震动记录推荐方法。"
+    assert out["研究目的"] == ""
 
 
 def test_f4_moves_whole_proposal_declaration_to_methods():
@@ -352,3 +354,79 @@ def test_f4_keeps_exploratory_and_purpose_objectives():
     out2, _ = _relocate_fragment_tails_en(dict(spans2), abstract2)
     assert out2["Objective"] == "To address thermal degradation of perovskite films"
     assert out2["Methods"].endswith("migration,")
+
+
+def test_moves_position_never_null_for_nonempty_text():
+    """2026-12-01 用户定稿：有文本的语步必须返回字符区间（句序号不能作为
+    唯一定位）。句内挖段（句子3挖中段）与跨句拼段（句子3中段+句子4~8）
+    句级定位失败时按小句兜底取首段区间。"""
+    from application.service.result_normalizer import normalize_result
+    abstract = ("合理选取地震动记录已成为基于性能抗震设计的关键。鉴于此，本文将地震动"
+                "记录按照震级、距离进行聚类分析，然后基于主成分分析对不同场地类别和聚类"
+                "分组的地震动记录进行排序，提出了一种聚类与主成分分析相结合的自适应地震动"
+                "记录选取方法。首先，将PEER强震数据库中的2157组水平双向地震动记录进行"
+                "聚类分析，将地震动记录分为四组。最后，根据主成分分析对地震动记录进行排序，"
+                "给出基于主成分排序的地震动记录推荐，为工程结构时程分析提供输入地震动。")
+    raw = {
+        "研究背景": "合理选取地震动记录已成为基于性能抗震设计的关键。",
+        "研究目的": "鉴于此，本文将地震动记录按照震级、距离进行聚类分析，提出了一种聚类与主成分分析相结合的自适应地震动记录选取方法。",
+        "研究方法": "然后基于主成分分析对不同场地类别和聚类分组的地震动记录进行排序，首先，将PEER强震数据库中的2157组水平双向地震动记录进行聚类分析，将地震动记录分为四组。最后，根据主成分分析对地震动记录进行排序，给出基于主成分排序的地震动记录推荐",
+        "研究结果": "",
+        "研究结论": "为工程结构时程分析提供输入地震动。",
+        "confidence": 0.8,
+        "sentence_count": 6,
+    }
+    out = normalize_result("zh-abstract-move", raw, {"text": abstract})
+    nonempty = [mv for mv in out["moves"] if mv["text"]]
+    assert nonempty, "应有非空语步"
+    for mv in nonempty:
+        assert mv["start"] is not None and mv["end"] is not None, f"{mv['label']} 位置为空"
+
+
+def test_rule_g2_moves_pure_method_purpose_to_methods():
+    """2026-12-01 用户实测蒲兴梅 BOPPPS 篇：摘要无背景无目的句、直接从方法
+    讲起，LLM 把 "文章对多源数据信息…进行融合,…" 给了目的。整段无真目的
+    标记（为了/旨在/探究…）且逐小句命中方法动词 → 整段并回方法，目的置空。"""
+    set_profile_by_code("mr_zh_abstract")
+    abstract = ("文章对多源数据信息(如操作时长、错误类型及知识测试成绩等)进行融合,"
+                "结合聚类分析与关联规则体系,对数据挖掘与预测模型算法实施有效控制与管理。"
+                "在此基础上构建的BOPPPS教学模型,可实现教学各环节的动态化关联,"
+                "从而精准设计教学目标,并建立前测-后测一体化的智能评估体系。"
+                "研究结果显示,两组差异显著。")
+    # 变体A：LLM 只把头部小句给目的
+    spans = {
+        "研究背景": "",
+        "研究目的": "文章对多源数据信息(如操作时长、错误类型及知识测试成绩等)进行融合,",
+        "研究方法": ("结合聚类分析与关联规则体系,对数据挖掘与预测模型算法实施有效控制"
+                     "与管理。在此基础上构建的BOPPPS教学模型,可实现教学各环节的动态化关联,"
+                     "从而精准设计教学目标,并建立前测-后测一体化的智能评估体系"),
+        "研究结果": "研究结果显示,两组差异显著。",
+        "研究结论": "",
+    }
+    out, _ = relocate_fragment_tails(dict(spans), abstract)
+    assert out["研究目的"] == ""
+    assert out["研究方法"].startswith("文章对多源数据信息")
+    # 变体B：LLM 把整段 S1 给目的
+    spans["研究目的"] = ("文章对多源数据信息(如操作时长、错误类型及知识测试成绩等)进行融合,"
+                        "结合聚类分析与关联规则体系,对数据挖掘与预测模型算法实施有效控制与管理。")
+    spans["研究方法"] = ("在此基础上构建的BOPPPS教学模型,可实现教学各环节的动态化关联,"
+                        "从而精准设计教学目标,并建立前测-后测一体化的智能评估体系")
+    out2, _ = relocate_fragment_tails(spans, abstract)
+    assert out2["研究目的"] == ""
+    assert out2["研究方法"].startswith("文章对多源数据信息")
+    assert "智能评估体系" in out2["研究方法"]
+
+
+def test_rule_g2_keeps_real_purpose_sentences():
+    """真目的句（探究型 gold-2 / 旨在型 E 案例）含目的标记，G2 不触发。"""
+    set_profile_by_code("mr_zh_abstract")
+    abstract = ("本研究探究大数据赋能高校体育场馆智慧化建设的作用机理、现实困境与实现路径。"
+                "采用文献资料法和逻辑分析法,围绕数据治理与运营协同开展归纳分析。")
+    spans = {
+        "研究背景": "",
+        "研究目的": "本研究探究大数据赋能高校体育场馆智慧化建设的作用机理、现实困境与实现路径。",
+        "研究方法": "采用文献资料法和逻辑分析法,围绕数据治理与运营协同开展归纳分析。",
+        "研究结果": "", "研究结论": "",
+    }
+    out, _ = relocate_fragment_tails(dict(spans), abstract)
+    assert out["研究目的"].startswith("本研究探究")
