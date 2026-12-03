@@ -1613,18 +1613,18 @@ export const demoClusterLabelPayload = {
 }
 
 export const demoReviewPayload = {
-  topic_or_keywords: '视觉与语言模型的推理多样性、高效推理与时间推理',
+  // 同一研究方向（类簇）的文献集（2026-11-29 用户定稿：批量文本与指定文献集
+  // 都是"同一个类簇的多篇文献"写综述，示例须体现这一点——钙钛矿稳定性方向）
+  topic_or_keywords: '钙钛矿太阳能电池稳定性研究',
   document_set: [
-    { document_id: 'DOC-EN-018', text: enPapers[0].abstract },
-    { document_id: 'DOC-EN-024', text: enPapers[1].abstract },
-    { document_id: 'DOC-EN-028', text: enPapers[2].abstract },
-    { document_id: 'DOC-EN-026', text: 'TimeReasoner studies whether slow-thinking language models can reason over temporal dynamics through inference-time multi-step reasoning.' },
+    { document_id: 'DOC001', text: '钙钛矿太阳能电池的效率提升是光伏领域的重要方向。本文针对钙钛矿薄膜热降解问题，采用界面钝化策略，引入有机配体抑制离子迁移。实验结果表明器件在85℃老化条件下T80寿命提升至1200小时，效率保持率超过90%。' },
+    { document_id: 'DOC002', text: '钙钛矿电池的长期稳定性制约产业化发展。本文发展缺陷钝化技术，利用有机盐分子处理薄膜表面。实验表明开路电压提升至1.2V，光电转换效率达到25.8%，为产业化提供了技术支撑。' },
+    { document_id: 'DOC003', text: '钙钛矿组件的户外稳定性是产业化的关键挑战。本文研究封装材料对水氧阻隔的影响，提出复合封装方案。湿热老化1000小时后效率保持90%，展示了良好的商业应用前景。' },
   ],
   document_metadata: [
-    { document_id: 'DOC-EN-018', title: enPapers[0].title, publication_date: '2026-04-01', source: 'arXiv' },
-    { document_id: 'DOC-EN-024', title: enPapers[1].title, publication_date: '2026-03-20', source: 'arXiv' },
-    { document_id: 'DOC-EN-028', title: enPapers[2].title, publication_date: '2026-01-30', source: 'Conference preprint' },
-    { document_id: 'DOC-EN-026', title: 'Can Slow-Thinking LLMs Reason Over Time?', publication_date: '2026-02-15', source: 'Conference preprint' },
+    { document_id: 'DOC001', title: '钙钛矿界面钝化策略', publication_date: '2025-06-18' },
+    { document_id: 'DOC002', title: '钙钛矿缺陷钝化技术', publication_date: '2025-03-20' },
+    { document_id: 'DOC003', title: '钙钛矿组件封装稳定性', publication_date: '2024-11-02' },
   ],
 }
 

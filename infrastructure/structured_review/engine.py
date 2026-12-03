@@ -832,14 +832,15 @@ class StructuredReviewEngine:
         } for item in candidates]
         if self.glm is not None:
             system_prompt = (
-                "你是研究问题类簇归纳器。仅根据给定研究问题及原文证据，为该类簇生成一个"
-                "简洁、可区分的类簇名称和一句归纳；不得增加证据中没有的研究对象、方法或结论。"
+                "你是研究方向归纳器。仅根据给定研究问题及原文证据，为该研究方向生成一个"
+                "简洁、可区分的方向名称和一句归纳（用'该方向'而非'该类簇'表述）；"
+                "不得增加证据中没有的研究对象、方法或结论。"
                 "只输出JSON：{\"data\":{\"label\":\"...\",\"summary\":\"...\"}}"
             )
             try:
                 response = self.glm.chat_json(
                     system_prompt,
-                    mark_untrusted(f"总主题：{topic}\n类簇内容：{json.dumps(evidence_rows, ensure_ascii=False)}"),
+                    mark_untrusted(f"总主题：{topic}\n方向内容：{json.dumps(evidence_rows, ensure_ascii=False)}"),
                     temperature=0.0, timeout=90.0, max_tokens=500,
                 )
                 data = response.get("data", response) if isinstance(response, dict) else {}
@@ -852,7 +853,7 @@ class StructuredReviewEngine:
         medoid = min(candidates, key=lambda item: len(item.question)).question
         label = re.sub(r"^(研究问题[:：]\s*)", "", medoid).strip()[:36]
         questions = "；".join(item.question for item in candidates[:3])
-        return label or topic[:36], f"该类簇包含以下有原文依据的研究问题：{questions}"
+        return label or topic[:36], f"该方向包含以下有原文依据的研究问题：{questions}"
 
     def _method_progress(
         self,
@@ -894,7 +895,23 @@ class StructuredReviewEngine:
         result_rows.sort(key=_result_row_score, reverse=True)
         top = result_rows[:4]
         if not top:
-            return []
+            # 三层结构兜底（2026-11-29 用户反馈：批量文本/文件模式树只有 RQ+M
+            # 两层，缺研究进展——指定文献集（全文入库）有结果句可抽，批量输入
+            # 的短文本/摘要可能无 _PROGRESS_CUES 命中句。从来源文档取信息量
+            # 最大的句子（含数字优先）作为进展证据，保证三层结构完整）
+            for doc in source_docs:
+                for sentence, start, end in _sentences(doc.text):
+                    if (len(sentence) >= 20
+                            and not _PSEUDO_LINE.search(sentence)
+                            and not _is_table_like(sentence)
+                            and not _is_section_run(sentence)):
+                        result_rows.append((sentence, doc, start, end))
+            result_rows.sort(key=lambda r: (
+                1 if re.search(r"\d+(?:\.\d+)?\s*(?:%|pp|points?)?", r[0]) else 0,
+                len(r[0])), reverse=True)
+            top = result_rows[:2]
+            if not top:
+                return []
         # 证据注册 + source_evidence（前端"溯源询证"抽屉的数据源：
         # document_id/title/source_section/evidence_excerpt/offsets）
         registry: Dict[Tuple[str, int, int], str] = {}
@@ -1073,7 +1090,7 @@ class StructuredReviewEngine:
                     status = "持续关注"
             else:
                 status = "持续关注"
-            # 热点名优先用 LLM 归纳的类簇名（简洁主题短语）；类簇名缺失才退回
+            # 热点名优先用 LLM 归纳的方向名（简洁主题短语）；方向名缺失才退回
             # 首条研究问题——原始问题句是长句证据，直接当热点名会带出引用标记
             # 和句中残片（2026-09-11 热点乱码根因）
             questions = row.get("research_questions") or []
@@ -1312,10 +1329,10 @@ class StructuredReviewEngine:
         evidence_by_id = {str(item["evidence_id"]): item for item in evidence_index}
         if self.glm is not None:
             system_prompt = (
-                "你是证据约束的科技综述写作器。只能使用给定类簇和证据句，生成报告概述及"
-                "与类簇一一对应的章节。每个章节必须列出支撑它的 evidence_ids；不得写趋势、"
+                "你是证据约束的科技综述写作器。只能使用给定研究方向和证据句，生成报告概述及"
+                "与研究方向一一对应的章节。每个章节必须列出支撑它的 evidence_ids；不得写趋势、"
                 "热点、时间演化或证据中不存在的结论。篇幅要求：概述 150-250 字；每章 "
-                "200-400 字，需综合该簇全部文献写透——覆盖研究问题、代表方法与主要结果，"
+                "200-400 字，需综合该方向全部文献写透——覆盖研究问题、代表方法与主要结果，"
                 "文献间有对比或递进关系要写出来，不得只罗列文献名。只输出JSON："
                 "{\"data\":{\"overview\":\"...\",\"sections\":[{\"cluster_id\":\"PC-001\","
                 "\"title\":\"...\",\"content\":\"...\",\"evidence_ids\":[\"EV-...\"]}]}}"
@@ -1373,7 +1390,7 @@ class StructuredReviewEngine:
             "evidence_ids": list(cluster.get("evidence_ids", [])),
         } for index, cluster in enumerate(cluster_rows)]
         overview = (
-            f"本报告围绕“{topic}”组织{len(cluster_rows)}个研究问题类簇；"
+            f"本报告围绕“{topic}”组织{len(cluster_rows)}个研究方向；"
             "所有章节均保留可返回原文的证据编号。"
         )
         return {"title": f"{topic}结构化综述", "overview": overview, "sections": sections}

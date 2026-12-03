@@ -947,6 +947,15 @@ def _guard_result_workspace(request: Request, record: Optional[Dict[str, Any]]) 
     _guard_workspace(request, task.get("workspace_id") if task else None)
 
 
+# 语言门工具的期望语言（2026-12-01 批量预检用；与引擎侧 LANGUAGE_BY_CODE
+# 的中英成对工具同口径，按 Vue tool_id 表达）：
+_LANGUAGE_GATE_BY_TOOL = {
+    "en-abstract-move": "en", "zh-abstract-move": "zh",
+    "en-classify": "en", "zh-classify": "zh",
+    "en-keyword": "en", "zh-keyword": "zh",
+    "fund-move": "zh",
+}
+
 JSON_ROUTES = {
     "/move/abstract/zh/text": ("zh-abstract-move", "text"),
     "/move/abstract/zh/texts": ("zh-abstract-move", "texts"),
@@ -1964,6 +1973,32 @@ def _file_endpoint(tool_id: str, multiple: bool):
                     # {"detail":...} 非 Vue 通用错误包络）
                     return JSONResponse(status_code=422, content={
                         "code": 42201, "message": _no_abstract_message(_no_abs),
+                        "data": {"task_id": "", "tool_id": tool_id, "status": "failed",
+                                 "input_type": payload.get("input_type", "files"), "progress": 0,
+                                 "total": 0, "success_count": 0, "failed_count": 0,
+                                 "results": [], "summary": {}, "available_exports": ["json", "csv"]},
+                        "meta": {},
+                    })
+            # 语言预检整批拦截（2026-12-01 用户定稿：批量混入跨语言文件时逐篇
+            # 异步执行才 partial_failed——点「在线测试」就应整单 422 弹窗点名
+            # 违规文件。判定复用引擎侧 _language_mismatch_error 同一口径
+            # （中文 >20 字即中文文献），单文件路径引擎已有同款同步报错）
+            _gate_lang = _LANGUAGE_GATE_BY_TOOL.get(tool_id)
+            if _gate_lang:
+                from application.service.semantic_service import _language_mismatch_error as _lm_err
+                _bad_lang: list = []
+                for item in extracted:
+                    _err = _lm_err(_gate_lang, str(item.get("text") or ""), None)
+                    if _err:
+                        _bad_lang.append(str(item.get("file_name") or "未命名"))
+                if _bad_lang:
+                    _lang_side = "中文" if _gate_lang == "en" else "英文"
+                    _want_side = "英文" if _gate_lang == "en" else "中文"
+                    return JSONResponse(status_code=422, content={
+                        "code": 42201,
+                        "message": (f"语言不匹配：上传文件中包含{_lang_side}文件"
+                                    f"（{'、'.join(_bad_lang[:5])}{'等 ' + str(len(_bad_lang)) + ' 个' if len(_bad_lang) > 5 else ''}），"
+                                    f"该功能点面向{_want_side}文献，请移除后重试。"),
                         "data": {"task_id": "", "tool_id": tool_id, "status": "failed",
                                  "input_type": payload.get("input_type", "files"), "progress": 0,
                                  "total": 0, "success_count": 0, "failed_count": 0,

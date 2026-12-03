@@ -352,7 +352,25 @@ principles: 'Sub-sentence semantic fragment splitting (core principle, 2026-11-0
   or explicit evaluation verbs ("experiments show", "we evaluate", "achieves X% on Y"). Conversely, an outcome
   claim embedded at the end of a method sentence ("..., leading to consistent improvements in zero-shot
   performance") is a Results fragment — split it at the comma/gerund boundary into Results, do not leave it
-  inside Methods.'
+  inside Methods. Additional split patterns (2026-11-30):
+  (a) "This study [compares/investigates/examines/analyzes] X and finds/discovers/shows that Y" —
+      the "This study [verb] X" clause → Objective (what the study does), the "finds/discovers/shows that Y" clause → Results (what was found);
+      split at "and finds/discovers/shows", never put the entire sentence into Results leaving Objective empty.
+  (b) "Experiments on X show/demonstrate Y" sentences are ALWAYS Results — never classify them as Methods
+      even when adjacent to method descriptions within the same span.
+  (c) Enumeration commas are NOT semantic boundaries (2026-11-30): a comma separating coordinated items
+      in a list ("combines adaptive dependency learning, multi-scale temporal encoding and consistency
+      regularization"; "including X, Y and Z"; "such as A, B or C") must NOT create a fragment split.
+      A bare noun-phrase continuation without its own subject/predicate is part of the preceding fragment —
+      never an independent move. Only split at a comma when the tail clause carries an independent move
+      function with its own predicate (e.g. "test results show…", "providing reference for…").
+  (d) A relative clause bound to the preceding noun ("that combines A, B and C"; "which integrates X with Y")
+      is part of the preceding fragment — do not split it off as a separate fragment.
+  (e) Proposal-declaration sentences are METHODS, never Objective (2026-11-30): "This study proposes/presents/
+      introduces/develops X [that combines A, B and C]" describes the method used (how) — assign the whole
+      sentence to Methods and leave Objective empty unless a separate exploratory declaration exists
+      ("This study compares/investigates/examines X [and finds Y]" → Objective per pattern (a), or
+      "To address X, we ..." purpose clauses).'
 system_prompt: 'You are an expert in rhetorical move recognition for English scientific abstracts. Extract five move semantic fragments from the input abstract.
 
   CORE RULE — Sub-sentence semantic fragments: a long sentence often serves multiple move functions and MUST be split at semantic boundaries (commas, semicolons, periods). Incomplete sentences are allowed, but each fragment must have a clear, independent move function.
