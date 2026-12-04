@@ -4,6 +4,12 @@ import { demoResponseForMode } from '../data/tool-overrides.ts'
 import vizWhitelist from '../data/viz-field-whitelist.json' with { type: 'json' }
 import { clusterTaskOptions, databaseResourceCatalog, documentCollectionOptions } from '../data/database-preview.ts'
 
+// 公网 API 基址（2026-12-04 用户定稿）：调用示例统一指向公网反向代理入口
+// http://183.62.232.63/dma/sem（网关把 /dma/sem/api/v1/* 转发到后端 8000）。
+// 鉴权用 Authorization: Bearer——公网代理不转发自定义 X-API-Key 头，只透传标准
+// Authorization。网关变更时改这一处即可。
+const PUBLIC_API_BASE = 'http://183.62.232.63/dma/sem'
+
 export const modeLabels: Record<InputMode, string> = {
   text: '单文本', 'batch-text': '批量文本', file: '单文件', batch: '批量文件',
   'existing-result': '历史聚类任务', collection: '已有文献集合'
@@ -1026,7 +1032,7 @@ import mimetypes
 import os
 import requests
 
-url = "https://api.example.com${endpoint}"
+url = "${PUBLIC_API_BASE}${endpoint}"
 headers = {"Authorization": "Bearer YOUR_API_KEY"}
 file_paths = ["paper_01.pdf", "paper_02.docx"]
 metadata = json.loads(r'''${JSON.stringify((payload as any).document_metadata, null, 2)}''')
@@ -1053,7 +1059,7 @@ finally:
 import requests
 
 # 语言检测、章节定位、阈值、模型策略和返回控制由服务内部自适应完成
-url = "https://api.example.com${endpoint}"
+url = "${PUBLIC_API_BASE}${endpoint}"
 headers = {
     "Content-Type": "application/json",
     "Authorization": "Bearer YOUR_API_KEY"
@@ -1074,7 +1080,7 @@ print(response.json())`
 from semantic_toolkit_sdk import SemanticToolkitClient
 
 client = SemanticToolkitClient(
-    base_url="https://api.example.com",
+    base_url="${PUBLIC_API_BASE}",
     api_key="YOUR_API_KEY"
 )
 
@@ -1093,9 +1099,9 @@ print(result)`
     const values = Array.isArray(fileEntry[1]) ? fileEntry[1] : [fileEntry[1]]
     const paths = JSON.stringify(values.map(value => String(value).replace(/^@/, '')))
     const formData = Object.fromEntries(Object.entries(payload).filter(([key]) => key !== field))
-    return `import json\nimport mimetypes\nimport os\nimport requests\n\nurl = "https://api.example.com${endpoint}"\nheaders = {"Authorization": "Bearer YOUR_API_KEY"}\nfile_paths = ${paths}\nstreams = []\nfiles = []\ntry:\n    for path in file_paths:\n        stream = open(path, "rb")\n        streams.append(stream)\n        mime = mimetypes.guess_type(path)[0] or "application/octet-stream"\n        files.append(("${field}", (os.path.basename(path), stream, mime)))\n    form_values = json.loads(r'''${JSON.stringify(formData, null, 2)}''')\n    data = {\n        key: json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else value\n        for key, value in form_values.items()\n    }\n    response = requests.post(url, headers=headers, files=files, data=data, timeout=300)\n    print(response.json())\nfinally:\n    for stream in streams:\n        stream.close()`
+    return `import json\nimport mimetypes\nimport os\nimport requests\n\nurl = "${PUBLIC_API_BASE}${endpoint}"\nheaders = {"Authorization": "Bearer YOUR_API_KEY"}\nfile_paths = ${paths}\nstreams = []\nfiles = []\ntry:\n    for path in file_paths:\n        stream = open(path, "rb")\n        streams.append(stream)\n        mime = mimetypes.guess_type(path)[0] or "application/octet-stream"\n        files.append(("${field}", (os.path.basename(path), stream, mime)))\n    form_values = json.loads(r'''${JSON.stringify(formData, null, 2)}''')\n    data = {\n        key: json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else value\n        for key, value in form_values.items()\n    }\n    response = requests.post(url, headers=headers, files=files, data=data, timeout=300)\n    print(response.json())\nfinally:\n    for stream in streams:\n        stream.close()`
   }
-  return `import json\nimport requests\n\nurl = "https://api.example.com${endpoint}"\nheaders = {\n    "Content-Type": "application/json",\n    "Authorization": "Bearer YOUR_API_KEY"\n}\npayload = json.loads(r'''${JSON.stringify(payload, null, 2)}''')\n\nresponse = requests.post(url, headers=headers, json=payload, timeout=300)\nprint(response.json())`
+  return `import json\nimport requests\n\nurl = "${PUBLIC_API_BASE}${endpoint}"\nheaders = {\n    "Content-Type": "application/json",\n    "Authorization": "Bearer YOUR_API_KEY"\n}\npayload = json.loads(r'''${JSON.stringify(payload, null, 2)}''')\n\nresponse = requests.post(url, headers=headers, json=payload, timeout=300)\nprint(response.json())`
 }
 
 export const pretty = (value: unknown) => JSON.stringify(value, null, 2)

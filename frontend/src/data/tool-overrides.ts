@@ -896,7 +896,10 @@ const reviewerPayloadSupplements: Record<string, Record<string, unknown>> = {
     domain_labeled_training_data: { source: 'system', resource_id: 'SELECTED_DOMAIN_NER_TRAINING_DATA' },
   },
   'relation-extract': {
-    upstream_ner_record_id: 'NER-20260816-001',
+    // 2026-12-04 真实记录 ID（公网部署上用 general-ner 调用示例同一输入铸造：
+    // 刘亭亭等地震动摘要，5 实体）——调用示例与响应示例同源；在目标环境重放需
+    // 该 NER 记录已存在（先跑一遍通用 NER 示例即可铸造）
+    upstream_ner_record_id: 'rec_76104495e9054043ae9d098b86de38fc',
   },
 }
 

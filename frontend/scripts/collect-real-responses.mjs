@@ -20,6 +20,13 @@ import { payloadFor } from '../src/utils/tooling.ts'
 const scriptDir = dirname(fileURLToPath(import.meta.url))
 const outFile = resolve(scriptDir, '..', 'src', 'data', 'real-responses.generated.json')
 const BASE = process.env.API_BASE || 'http://127.0.0.1:8000'
+// 2026-12-04 公网采集：API_BASE=http://183.62.232.63/dma/sem 经反向代理打真实
+// 后端。代理不转发自定义 X-API-Key（只透传标准 Authorization），而本地直连的
+// 鉴权中间件只认 X-API-Key——两个头同时带上，两边通吃；API_KEY 环境变量注入
+const API_KEY = process.env.API_KEY || ''
+const authHeaders = API_KEY
+  ? { 'X-API-Key': API_KEY, Authorization: `Bearer ${API_KEY}` }
+  : {}
 
 const TEXT_TOOLS = [
   'zh-abstract-move', 'en-abstract-move', 'fund-move',
@@ -75,7 +82,7 @@ async function callEndpoint(endpoint, payload, label) {
   try {
     const res = await fetch(BASE + endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json', ...authHeaders },
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(TIMEOUT_MS),
     })
