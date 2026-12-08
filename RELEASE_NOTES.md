@@ -16,7 +16,7 @@ tar xzf clc-vectors.tar.gz -C rag_store/clc_rag/
 ```
 
 > 不下载可自行重建：`python -m scripts.encode_full_index` + `python -m scripts.encode_m3_index`
-> （需先装好 bge 模型，纯 CPU 约 1-2 小时）。
+> （需先装好 bge 模型，纯 CPU 约 1-2 小时，GPU 数分钟）。
 
 ## 2. bge 模型权重（不在此发布，约 5.7G）
 
@@ -39,7 +39,9 @@ NER gold 标注（`data/ner/*.json`）同样随仓库附带。
 ## 4. MinerU pipeline 模型（可选，约 4.6G）
 
 仅扫描版 PDF 解析需要。安装 mineru 后首次调用自动下载到 `~/.cache/modelscope/`。
-纯 CPU 使用 `pipeline` 后端（不需要 vllm；`vlm-engine` 为 GPU 场景选项）。
+`pipeline` 后端 CPU/GPU 自适应：装 CUDA 版 torch 即自动用 GPU（扫描件 OCR 约 0.6 秒/页，
+3080 Ti 实测），装 CPU 版则纯 CPU（16 核机器单文件 30–90 秒，低配额容器更慢）。
+两种口径都不需要 vllm；`vlm-engine` 才是独立的 GPU/vllm 方案。
 
 ## 接收方完整部署流程
 
