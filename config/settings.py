@@ -134,6 +134,21 @@ class Settings:
     # 页切片并行解析：15核CPU实测单请求已吃满核（并发分片抢核反而更慢：877s vs ~600s），
     # 默认关闭。GPU/vllm 部署（推理不再吃CPU核）时可开启换吞吐。
     MINERU_PARALLEL_SLICES: bool = os.getenv("MINERU_PARALLEL_SLICES", "false").lower() == "true"
+    # ---- MinerU 4.x V1 API（2026-12-09 接入临时 4.0.12 服务）----
+    # 协议版本显式选择：3=旧 /file_parse+/tasks 信封（默认，保持现状）；4=V1 /v1/* API
+    # （Bearer 认证、query 参数、200 同步/202 任务轮询）。不做自动探测，避免网络抖动
+    # 导致协议漂移。非法值一律按 3 处理。回滚时须连同 MINERU_API_URL/KEY/TIER/OCR_MODE
+    # 一并恢复，不能只换回 URL。
+    MINERU_API_VERSION: str = os.getenv("MINERU_API_VERSION", "3")
+    # 4.x Bearer 密钥（Authorization: Bearer <key>）；空=匿名。仅 version=4 时随请求发送，
+    # 且只发给同源地址（服务返回的 status_url/result_url 做同源校验后才携带）。
+    MINERU_API_KEY: str = os.getenv("MINERU_API_KEY", "")
+    # 4.x 解析档位（服务公布 flash|basic；枚举 flash/basic/standard/advanced，以目标服务为准）。
+    # version=4 时必填语义（空则不传参数、由服务端决定，可能 4xx）。
+    MINERU_TIER: str = os.getenv("MINERU_TIER", "")
+    # 4.x OCR 模式：auto|txt|ocr（服务默认 auto）。txt=仅 PDF 文本层提取（扫描件会得到空
+    # 内容）；扫描件场景应显式设 ocr。空=不传参数（服务默认 auto）。
+    MINERU_OCR_MODE: str = os.getenv("MINERU_OCR_MODE", "")
 
     # ---- PDF 抽取双模式 ----
     # full=所有 PDF 走 mineru vlm-engine（原样，高质量慢）；light=所有工具走 PyMuPDF
