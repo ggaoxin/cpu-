@@ -40,10 +40,34 @@ AXIS_PROMPTS = {
     "technical": {
         "criterion": "所围绕的技术任务（方法、模型、算法层面）",
         "example": "如'大模型微调'——LoRA 微调、指令微调、全参数微调等方法不同的文献同属一簇，可写成一篇微调综述；'扩散模型图像生成'同理",
+        # 2026-12-13 用户定稿：技术路线轴的簇名必须是方法/技术族名——此前簇名
+        # 常被起成研究任务短语（"地震动记录智能筛选"），与应用场景轴的命名无法
+        # 区分。任务相同但方法不同的簇，簇名取共同的方法学特征。
+        "naming": (
+            "⚠️ 簇名命名铁律（技术路线轴）：簇名必须是【方法/技术族名】，即该簇文献共同使用的"
+            "方法学路线。标准形态：'〈方法学派〉与〈技术特征〉'（用户定稿范例：'无监督聚类与特征降维'"
+            "'深度学习与时序建模''概率统计与不确定性分析'——按方法学归纳，不提具体应用任务）。"
+            "禁止用研究任务、研究对象或应用场景短语命名——'地震动记录筛选''结构响应预测'"
+            "'图像去噪'这类表述说的是做什么（任务），不是怎么做（技术路线），一律不合格。"
+            "若簇内方法各异而任务相同，簇名概括其共同的方法学层面（如都属机器学习则'机器学习建模'）。"
+        ),
+        "keywords_rule": (
+            "keywords 前几项优先方法/算法/模型术语（如 K-means、模糊聚类、LSTM、蒙特卡洛模拟），"
+            "任务/对象词只能排在方法词之后。"
+        ),
     },
     "application": {
         "criterion": "所研究的应用场景/研究对象（问题与领域层面）",
         "example": "如'社交机器人检测'——从 text、image、知识图谱等不同角度着手的文献同属一簇，可写成一篇检测综述；'糖尿病诊疗'同理",
+        "naming": (
+            "⚠️ 簇名命名铁律（应用场景轴）：簇名必须是【应用场景/研究对象名】，即该簇文献共同"
+            "研究的问题或对象（如'地震动记录筛选''糖尿病肾病诊疗''社交机器人检测'）。"
+            "禁止用具体方法名命名（'K-means聚类''LSTM'是手段不是场景）——方法各异的文献"
+            "只要研究同一问题就同属一簇，簇名取该问题本身。"
+        ),
+        "keywords_rule": (
+            "keywords 前几项优先场景/对象/问题术语，具体方法名排在场景词之后。"
+        ),
     },
 }
 
@@ -54,8 +78,9 @@ GROUP_SYSTEM_TEMPLATE = (
     "大领域相同但侧重不同的文献（如模型优化 vs 机器人检测；同是多模态但技术"
     "路线不同）必须分成不同簇——按最细合理粒度分组，宁多勿合；只有实质同路"
     "线/同场景才合并。孤立文献可单列。\n"
+    "{naming}\n"
     '只输出JSON：{{"groups":[{{"name":"簇名（10字内）","docs":[文献编号,...],"keywords":["关键词1","关键词2","关键词3"]}}]}}'
-    "\nkeywords 要求：3-5 个该簇文献的专业术语（至少 2 个），优先级：① 论文命名的方法/模型名"
+    "\nkeywords 要求：3-5 个该簇文献的专业术语（至少 2 个），{keywords_rule}其余优先级：① 论文命名的方法/模型名"
     "（如 TTSR、Self-Harmony、Memex、FLB）；② 核心技术术语（如 reinforcement learning、"
     "pseudo-label method）；③ 研究对象。逐字摘录原文，不得翻译、缩写、概括或造新词；"
     "禁止用描述性句子片段（如 'Student and a Teacher at test time' 是机制描述不是术语，"
@@ -199,7 +224,9 @@ def _group_once(glm, papers: List[Dict[str, Any]], moves: List[Dict[str, List[st
         else:
             sents = (mv["研究背景"] + mv["研究目的"])[:3]
         lines.append(f"[{i + 1}]「{mark_untrusted(title)}」{mark_untrusted('；'.join(s[:120] for s in sents[:2]))}")
-    system = GROUP_SYSTEM_TEMPLATE.format(which=which, criterion=spec["criterion"], example=spec["example"])
+    system = GROUP_SYSTEM_TEMPLATE.format(
+        which=which, criterion=spec["criterion"], example=spec["example"],
+        naming=spec["naming"], keywords_rule=spec["keywords_rule"])
     if target_k:
         system += f"\n用户要求类簇数量约为 {target_k} 个（允许±1 浮动），请按此粒度分组。"""
     try:
@@ -817,11 +844,13 @@ def _pad_cluster_terms(base: Any, moves_list: List[Dict[str, Any]], indices: Lis
 
 
 def _name_fallback_groups(glm_client, papers, groups, moves=None,
-                           language_type="auto", label_length_limit=10) -> None:
+                           language_type="auto", label_length_limit=10, axis="technical") -> None:
     """向量兜底/显式算法路径 LLM 生成语义簇名（2026-10-15：兜底不再只叫"簇N"）。
 
     按 language_type 和 label_length_limit 生成语义名 + 关键词。
     题名可能是文件名（4.pdf），补语步句做语境；失败时保留"簇N"占位名。
+    2026-12-13 轴感知命名（用户定稿）：技术路线轴簇名=方法学族名，应用场景轴
+    簇名=场景/对象名——此前轴不分，兜底名常与应用场景轴的命名混淆。
     """
     if not groups or not glm_client:
         return
@@ -830,6 +859,14 @@ def _name_fallback_groups(glm_client, papers, groups, moves=None,
         _lang_note = " 标签用英文。"
     elif language_type == "zh":
         _lang_note = " 标签用中文。"
+    _axis_note = (
+        "簇名必须按方法学路线命名（如'无监督聚类与特征降维''深度学习与时序建模'"
+        "'概率统计与不确定性分析'），禁止用研究任务或应用场景短语命名"
+        "（'地震动记录筛选''结构响应预测'是任务不是技术路线）。"
+        if axis == "technical" else
+        "簇名必须按应用场景/研究对象命名（如'地震动记录筛选''糖尿病肾病诊疗'），"
+        "禁止用具体方法名命名（'K-means聚类''LSTM'是手段不是场景）。"
+    )
     def _ctx(idx):
         title = str(papers[idx].get('title') or f'DOC{idx + 1}')
         if moves and idx < len(moves):
@@ -844,7 +881,7 @@ def _name_fallback_groups(glm_client, papers, groups, moves=None,
     try:
         out = glm_client.chat_json(
             f"你是文献聚类命名专家。根据每簇的文献题名，为每个簇起一个"
-            f" {label_length_limit} 字以内的语义名（概括该簇的共同研究方向）{_lang_note}，"
+            f" {label_length_limit} 字以内的语义名（概括该簇的共同研究方向）。{_axis_note}{_lang_note}"
             "并给 2-3 个关键词。只输出JSON："
             '{"named":[{"index":1,"name":"簇名","keywords":["词1","词2"]},...]}',
             f"聚类结果（题名即簇内文献）：\n{mark_untrusted(listing)}\n请按簇序号逐一命名。\n\n"
@@ -1085,12 +1122,39 @@ def _is_degenerate_name(value: str) -> bool:
             or _TASK_NAME_BLACKLIST.search(v) is not None)
 
 
-def _name_task_groups(glm_client, papers, groups, task_rows) -> None:
+def _looks_like_task_name(name: str, tasks: List[str]) -> bool:
+    """簇名是否仍是任务级表述（技术路线轴校验，2026-12-13）。
+
+    判定：簇名与任一成员任务名完全一致，或去空白后字符重合率 ≥0.7
+    （'结构地震易损性评估' vs 任务'结构地震易损性评估'=1.0 → 判不合格）。
+    """
+    n = re.sub(r"\s+", "", str(name or ""))
+    if not n:
+        return False
+    for t in tasks:
+        t2 = re.sub(r"\s+", "", str(t or ""))
+        if not t2:
+            continue
+        if n == t2:
+            return True
+        shorter, longer = (n, t2) if len(n) <= len(t2) else (t2, n)
+        overlap = sum(1 for ch in shorter if ch in longer) / max(len(shorter), 1)
+        if overlap >= 0.7:
+            return True
+    return False
+
+
+def _name_task_groups(glm_client, papers, groups, task_rows, axis="application") -> None:
     """阶段三：多篇簇 LLM 命名（从成员任务/分支浓缩）+ 黑名单兜底。
 
     成员任务名完全一致时直接采用（无需 LLM）；不一致或命中领域词黑名单时
     让 LLM 按成员任务重新命名，仍不合规则回退到成员中出现最多的任务名。
+    2026-12-13 轴感知命名（用户定稿）：应用场景轴簇名=任务/场景名（原行为）；
+    技术路线轴簇名=方法族名——从成员方法分支浓缩（范例形态'无监督聚类与特征
+    降维''深度学习与时序建模''概率统计与不确定性分析'），禁止任务级命名
+    （'地震响应预测'是任务不是技术路线）。
     """
+    _technical = (axis == "technical")
     for g in groups:
         idxs = g["indices"]
         if len(idxs) < 2:
@@ -1110,8 +1174,77 @@ def _name_task_groups(glm_client, papers, groups, task_rows) -> None:
         branches = [task_rows[i].get("branch") or "" for i in idxs]
         candidate = g.get("name") or ""
         if len(set(t for t in tasks if t)) <= 1 and candidate and not _TASK_NAME_BLACKLIST.search(candidate):
-            continue  # 同任务多分支：任务名即簇名，无须 LLM
+            if not _technical:
+                continue  # 应用场景轴：同任务多分支，任务名即簇名，无须 LLM
+            # 技术路线轴：即便成员任务一致，簇名也须换成方法族名（成员分支可能不同）
         try:
+            if _technical:
+                # 技术路线轴：成员方法分支一致时直接用分支名，无须 LLM
+                uniq_branches = set(b for b in branches if b)
+                if len(uniq_branches) == 1 and not _TASK_NAME_BLACKLIST.search(next(iter(uniq_branches))):
+                    continue
+                _tech_prompt = (
+                    "你是类簇命名专家。",
+                    "为下面这组文献的类簇起名（技术路线轴聚类）。它们的研究任务与"
+                    "各自的方法分支如下：\n"
+                    + "\n".join(f"- 任务「{mark_untrusted(t)}」方法分支「{mark_untrusted(b)}」" for t, b in zip(tasks, branches) if t or b)
+                    + "\n要求：簇名 = 这组文献共同的方法学路线（方法族名），标准形态"
+                      "'〈方法学派〉与〈技术特征〉'（范例：'无监督聚类与特征降维'"
+                      "'深度学习与时序建模''概率统计与不确定性分析'）。禁止用研究任务"
+                      "或应用场景命名——'地震响应预测''图像去噪''易损性评估'说的是做什么"
+                      "（任务），不是怎么做（技术路线），一律不合格。8-12 字，禁止"
+                      "'大模型''多模态''深度学习'等领域级宽泛词。"
+                      '只输出JSON：{"name":"簇名"}')
+                nm = ""
+                for _attempt in range(2):
+                    if _attempt == 0:
+                        raw = glm_client.chat_json(_tech_prompt[0], _tech_prompt[1],
+                                                   temperature=0.0, timeout=45.0, max_tokens=120)
+                    else:
+                        # 重试：点名上次不合格答案，强调禁令
+                        raw = glm_client.chat_json(
+                            _tech_prompt[0],
+                            _tech_prompt[1] + f"\n注意：'「{mark_untrusted(nm)}」'是任务级命名，不合格——"
+                            "簇名必须从方法分支归纳方法族名，禁止出现任务表述。",
+                            temperature=0.0, timeout=45.0, max_tokens=120)
+                    nm = str((raw.get("data", raw) if isinstance(raw, dict) else {}).get("name") or "").strip()[:14]
+                    if nm and not _TASK_NAME_BLACKLIST.search(nm) \
+                            and not re.fullmatch(r"(簇|孤立文献|文献|未分组)\s*\d*", nm) \
+                            and not _looks_like_task_name(nm, tasks):
+                        break
+                if nm and not _TASK_NAME_BLACKLIST.search(nm) and not _looks_like_task_name(nm, tasks):
+                    g["name"] = nm
+                else:
+                    # 兜底①（2026-12-13 用户定稿）：换问法——不问"这组文献该叫什么"，
+                    # 而问"这些方法共同属于哪个方法学类别"（蒙特卡洛+贝叶斯推断 →
+                    # 概率统计与随机模拟/不确定性分析）。方法归类比簇命名更贴近方法学
+                    # 抽象层，LLM 执行更稳。
+                    try:
+                        raw2 = glm_client.chat_json(
+                            "你是科研方法论专家。",
+                            "下面是同一类簇内各文献实际使用的研究方法：\n"
+                            + "\n".join(f"- {mark_untrusted(b)}" for b in branches if b)
+                            + "\n问：这些方法在方法论上共同属于什么类别/学派？"
+                              "（如概率统计与随机模拟、不确定性分析、优化方法、监督学习、"
+                              "无监督聚类、图与网络分析、控制与反馈……）"
+                              "用 8-12 字的方法学类别名回答，须概括所有列出的方法，"
+                              "禁止出现任何应用任务或研究对象——'地震''结构''响应预测'"
+                              "'易损性评估'等任务词一律不合格。"
+                              '只输出JSON：{"name":"方法学类别名"}',
+                            temperature=0.0, timeout=45.0, max_tokens=120)
+                        nm2 = str((raw2.get("data", raw2) if isinstance(raw2, dict) else {}).get("name") or "").strip()[:14]
+                        if nm2 and not _TASK_NAME_BLACKLIST.search(nm2) \
+                                and not _looks_like_task_name(nm2, tasks) \
+                                and not re.fullmatch(r"(簇|孤立文献|文献|未分组)\s*\d*", nm2):
+                            g["name"] = nm2
+                            continue
+                    except Exception:  # noqa: BLE001
+                        pass
+                    # 兜底②：取最长的方法分支名（方法语义保底，好过任务名）
+                    _b = max((b for b in branches if b and not _TASK_NAME_BLACKLIST.search(b)), key=len, default="")
+                    if _b:
+                        g["name"] = _b[:14]
+                continue
             raw = glm_client.chat_json(
                 "你是类簇命名专家。",
                 "为下面这组文献的类簇起名。它们共享同一研究任务，各文献的方法分支如下：\n"
@@ -1142,7 +1275,7 @@ def _task_anchored_groups(glm_client, papers, moves, axis, encoder,
             return []
         groups = _task_semantic_groups(papers, task_rows, encoder, glm_client,
                                        AUTO_TASK_SIMILARITY, axis=axis, axis_moves=moves)
-        _name_task_groups(glm_client, papers, groups, task_rows)
+        _name_task_groups(glm_client, papers, groups, task_rows, axis=axis)
         return groups if groups else []
     except Exception:  # noqa: BLE001 - 三段式任何失败回退老路径
         return []
@@ -1215,7 +1348,7 @@ def run_move_aligned_clustering(papers, *, selected_axis, glm_client, encoder=No
             if cluster_count == 1:
                 groups = [{"name": "单一类簇", "indices": list(range(n)), "keywords": []}]
                 _name_fallback_groups(glm_client, papers, groups, moves,
-                                      language_type=language_type)
+                                      language_type=language_type, axis=selected_axis)
                 method = "single_cluster_requested"
             elif USE_TASK_ANCHORED_GROUPING:
                 # 三段式任务锚定分组（2026-10-20 晚）：粒度=数值阈值而非提示词
@@ -1238,10 +1371,11 @@ def run_move_aligned_clustering(papers, *, selected_axis, glm_client, encoder=No
         if not groups and encoder is not None:
             groups = _vector_fallback(papers, moves, selected_axis, encoder, fixed_k=cluster_count)
             method = "move_vector_fallback"
-            _name_fallback_groups(glm_client, papers, groups, moves)
+            _name_fallback_groups(glm_client, papers, groups, moves, axis=selected_axis)
     # 直采路径 language_type=en 时重命名（深度聚类给的是中文簇名）
     if groups and glm_client and language_type == "en":
-        _name_fallback_groups(glm_client, papers, groups, moves, language_type="en")
+        _name_fallback_groups(glm_client, papers, groups, moves, language_type="en",
+                              axis=selected_axis)
     if not groups:
         raise ValueError("语步对齐聚类失败：LLM 分组与向量兜底均未产出有效结果")
 
