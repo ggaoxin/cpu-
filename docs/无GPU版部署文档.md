@@ -1,8 +1,16 @@
 # 无 GPU 版完整部署指南
 
-> 适用:无显卡服务器 ｜ CPU only ｜ 不依赖 vllm/cuda ｜ 文档日期 2026-08-25
+> 适用:无显卡服务器 ｜ CPU only ｜ 不依赖 vllm/cuda ｜ 文档日期 2026-08-25（2026-12-08 增补设备口径与性能分档）
 >
-> 本包是极速版的 **CPU 适配版**:所有 GPU 依赖改为 CPU 路径——bge 向量走 CPU、mineru 走 onnxruntime pipeline(不用 vllm)、PyMuPDF 取文本纯 CPU、GLM 走云 API(不占本地 GPU)。**甲方机器无需 GPU、无需 CUDA、无需 vllm**。
+> 本包是极速版的 **CPU 适配版**:所有 GPU 依赖改为 CPU 路径——bge 向量走 CPU、mineru 走 pipeline 后端(不用 vllm)、PyMuPDF 取文本纯 CPU、GLM 走云 API(不占本地 GPU)。**甲方机器无需 GPU、无需 CUDA、无需 vllm**。
+>
+> **设备口径(2026-12-08 增补)**:本项目**不在代码里强制设备**,设备随环境里的 torch 构建自适应——
+> 按本指南装 CPU 版 torch 即全程纯 CPU;若机器有 NVIDIA GPU 且装的是 CUDA 版 torch(pypi 默认),
+> MinerU pipeline 启动时 `torch.cuda.is_available()` 为真即**自动**把模型放上 GPU(服务日志可见
+> `GPU Memory: ...`),bge 同理自动切 CUDA——无需 vllm,也无需改任何配置。
+> 实测参考(49 页/11.3MB 扫描件):GPU(RTX 3080 Ti)推理 ~28s(≈0.6 秒/页);16 核 x86 CPU
+> 单文件 30–90s;≤8 核低配额容器(如 2核请求/8核上限的 K8s/ARM64)可达 **10 分钟级**,
+> 网关超时与容量务必按目标环境实测标定。
 >
 > 代码已 grep 确认**无任何 GPU 硬依赖**:`cuda` 仅用于 `torch.cuda.is_available()` 条件检测 + `BGE_DEVICE="cuda" if _gpu_available() else "cpu"` 自适应,无 `.to("cuda")` 硬编码。19 个工具全部能在 CPU 跑通。
 
@@ -14,7 +22,7 @@
 |---------|----------|-----------|
 | 17 个纯文本工具(abstract-move / fund-move / zh+en-classify / zh+en-keyword / domain-classify / rq-detect / concept-definition / general-ner / research-ner / domain-ner / relation-extract / cluster-label / structured-review 等) | PyMuPDF(CPU)+ GLM 云 | **快**(秒级,与 GPU 版几乎同) |
 | deep-cluster / 综述 / 文献集合 | bge-m3 CPU + GLM | **慢但能跑**(单篇 5–30s,m3 sparse 固有) |
-| citation-intent / citation-sentiment | mineru pipeline(onnxruntime CPU) | **慢但能跑**(单文件 30–90s);不部署 mineru 则降级 pdfplumber(能跑,版面降) |
+| citation-intent / citation-sentiment | mineru pipeline(CPU 口径) | **慢但能跑**(多核 x86 单文件 30–90s;CUDA torch 环境自动上 GPU,49 页扫描件实测 ~28s);不部署 mineru 则降级 pdfplumber(能跑,版面降) |
 | 双栏/扫描件回退 | mineru pipeline CPU | 慢,但质量优于 pdfplumber |
 | CLC 分类(zh/en-classify) | bge m3/large rerank CPU | 慢(10–30s/篇),准 |
 
@@ -125,6 +133,11 @@ export MINERU_CPU_ENV=/your/path/to/mineru_cpu
 ```
 
 `scripts/mineru_api_cpu.sh` 与 GPU 版差异:不清 GPU 残留(无 GPU)、不等显存、不传 `--enable-vlm-preload`(无 vllm)、并发默认 3、已设 `OMP_NUM_THREADS=4`。
+
+> ⚠️ **OMP 覆盖陷阱(实测踩过)**:脚本里是 `export OMP_NUM_THREADS=${OMP_NUM_THREADS:-4}`,若登录
+> shell 全局环境已 export 过该变量(如 AutoDL 镜像的 `/etc/profile.d/autodl.env.sh` 设 20),
+> `${VAR:-4}` 回退**不会生效**,进程会继承全局值(20),与"留核给后端"的设计意图相反。部署后务必
+> 核实实际值:`tr '\0' '\n' </proc/$(pgrep -f mineru-api | head -1)/environ | grep OMP`。
 
 ### 5.3 supervisor 守护(生产推荐)
 
@@ -306,15 +319,18 @@ CPU 版速度天花板 = bge-m3 CPU 推理 + onnxruntime pipeline(已核实 deep
 3. **GLM 云 API**:不占本地 CPU/GPU,是 CPU 版的免费提速(已是)。
 4. **PyMuPDF 取文**:17 工具已秒级(已是)。
 
-**性能预期(CPU 版,保留全功能)**:
+**性能预期(保留全功能;口径:多核 x86 CPU,8–16 核基准)**:
 
 | 工具类型 | CPU 表现 |
 |---------|---------|
 | 17 纯文本工具 | 秒级,与 GPU 版差距小 |
 | deep-cluster / 综述 / 文献集合(bge-m3 CPU) | 单篇 5–30s,批量累积 |
-| citation-intent/sentiment(mineru pipeline CPU) | 单文件 30–90s(vllm 9.5s 的 3–9 倍) |
+| citation-intent/sentiment(mineru pipeline CPU) | 单文件 30–90s(vllm 9.5s 的 3–9 倍);CUDA torch 环境自动上 GPU,49 页扫描件实测 ~28s;≤8 核低配额容器(2核请求/8核上限 K8s/ARM64)实测可达 10 分钟级 |
 | CLC 分类(bge rerank CPU) | 一篇 10–30s |
 | 双栏/扫描回退(mineru pipeline CPU) | 慢,但质量优于 pdfplumber |
+
+> 上表 CPU 数值均以**核数充足(8–16 核)的 x86 机器**为口径;CPU 配额低于此(容器限核/ARM64)
+> 时按比例劣化,**网关超时不要照抄本表**,应在目标环境用真实扫描件实测标定。
 
 > 若某项太慢影响使用,可选(有损质量,本包默认未启用):citation 清空 `STRUCTURE_DEPENDENT_TOOLS` 走 PyMuPDF(秒级,版面降)、CLC 降级规则不用 rerank(秒级,精度降)、双栏/扫描强制 pdfplumber 不回退 mineru(快,质量降)。
 
@@ -367,3 +383,7 @@ export OMP_NUM_THREADS=4    # 限 onnxruntime/numpy 线程,留核给系统/后�
 | `README_极速版完整包.md` | 项目整体说明 |
 
 > GPU 版的 `mineru-api.conf` / `mineru_api_guarded.sh` / `.env`(vlm-engine) 本包也保留,供有 GPU 机器切换。无 GPU 机器用上述 `.nogpu` / `_cpu` 系列即可。
+>
+> 另注(2026-12-08):**有 GPU 的机器不切 vllm-engine 也能吃到 GPU 加速**——保持 pipeline 后端,
+> 仅把 mineru 环境里的 torch 换成 CUDA 版(pypi 默认即是),pipeline 启动时自动检测并用 GPU;
+> vllm-engine 是另一档方案(VLM 模型常驻显存,单文件 ~9.5s),需要 vllm 且显存充裕时才考虑。

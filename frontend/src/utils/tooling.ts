@@ -4,11 +4,10 @@ import { demoResponseForMode } from '../data/tool-overrides.ts'
 import vizWhitelist from '../data/viz-field-whitelist.json' with { type: 'json' }
 import { clusterTaskOptions, databaseResourceCatalog, documentCollectionOptions } from '../data/database-preview.ts'
 
-// 公网 API 基址（2026-12-04 用户定稿）：调用示例统一指向公网反向代理入口
-// http://183.62.232.63/dma/sem（网关把 /dma/sem/api/v1/* 转发到后端 8000）。
-// 鉴权用 Authorization: Bearer——公网代理不转发自定义 X-API-Key 头，只透传标准
-// Authorization。网关变更时改这一处即可。
-const PUBLIC_API_BASE = 'http://183.62.232.63/dma/sem'
+// 调用示例 API 基址（2026-12-04 更新：内网网关入口 http://192.168.202.109:31877/dma/sem，
+// 路径前缀与后端转发关系同原公网入口 /dma/sem/api/v1/* → 后端 8000）。鉴权统一
+// Authorization: Bearer——标准头可穿越绝大多数反向代理。网关变更时改这一处即可。
+export const PUBLIC_API_BASE = 'http://192.168.202.109:31877/dma/sem'
 
 export const modeLabels: Record<InputMode, string> = {
   text: '单文本', 'batch-text': '批量文本', file: '单文件', batch: '批量文件',

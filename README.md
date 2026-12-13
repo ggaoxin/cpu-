@@ -1,10 +1,13 @@
-# 语义计算工具库（Semantic Toolkit）— 纯 CPU 版
+# 语义计算工具库（Semantic Toolkit）— CPU 可跑 · GPU 自动加速版
 
 面向科技文献全生命周期的语义计算底座，采用 **DDD（领域驱动设计）分层架构**。
 共 **10 个功能项、19 个功能点**，统一由 **GLM 大模型 + 独立规则库** 驱动实现。
 
-**本仓库特点：完整可复现的纯 CPU 部署**——不需要 GPU，只需要一台能联网调 GLM API
-的机器（1.2GHz×15核级别的服务器即可），所有功能点均可正常运行。
+**本仓库特点：无 GPU 也能完整运行，有 GPU 自动加速**——纯 CPU 部署只需要一台能联网调
+GLM API 的机器（1.2GHz×15核级别的服务器即可跑通全部功能点）；若机器有 NVIDIA GPU
+且装的是 CUDA 版 torch，MinerU pipeline 与 bge 编码会**自动**改用 GPU（无需改任何
+配置，设备选择随 torch 构建自适应），扫描件 OCR 提速约一个数量级。详见第五节
+「设备口径」。
 
 > 运行约束：正式后端模型调用由 `GLM_MODEL` 配置，默认 `glm-5.2`。模型型功能不会用演示数据
 > 伪装真实响应；缺少密钥或调用失败时返回明确错误。开发联调可设置
@@ -28,8 +31,8 @@
 | 结构化自动综述 | 多文献综述 | 研究问题树 + 证据溯源 + 趋势热点 |
 
 技术栈：**Vue 3 + Vite**（前端）/ **FastAPI**（后端）/ **MySQL 8**（持久化，也支持 SQLite）/
-**GLM-5.2**（智谱 API，OpenAI 兼容协议）/ **bge 向量模型**（本地 CPU 推理）/
-**MinerU**（可选，扫描件 PDF 解析）。
+**GLM-5.2**（智谱 API，OpenAI 兼容协议）/ **bge 向量模型**（本地推理，CPU/GPU 自适应）/
+**MinerU**（可选，扫描件 PDF 解析，CPU/GPU 自适应）。
 
 ---
 
@@ -46,7 +49,7 @@
 
 > CLC 向量索引库（中图分类法外部知识库）编码了 40912 条 CLC 类目的 bge-large/bge-m3
 > 向量。若不下载，可用 `python -m scripts.encode_full_index` + `python -m scripts.encode_m3_index`
-> 自行重建（需先装好 bge 模型，纯 CPU 约需 1-2 小时）。
+> 自行重建（需先装好 bge 模型，纯 CPU 约需 1-2 小时，GPU 数分钟）。
 >
 > 测试数据集已随仓库附带（`data/datasets/`，12M）。
 
@@ -54,7 +57,8 @@
 
 ## 三、快速开始（完整复现）
 
-以下步骤在一台全新的 Ubuntu 22.04（无 GPU）上验证通过。
+以下步骤在一台全新的 Ubuntu 22.04（无 GPU）上验证通过；有 GPU 的机器同步骤适用，
+只是第 1 步的 torch 换装 CUDA 版即可自动启用 GPU 加速。
 
 ### 1. 克隆并安装依赖
 
@@ -63,7 +67,10 @@ git clone https://github.com/ggaoxin/cpu-.git semantic_toolkit
 cd semantic_toolkit
 
 # Python 依赖（Python ≥ 3.10）
-# 纯 CPU 机器务必用 CPU 版 torch（本仓库要求 torch>=2.6，transformers 5.x 加载权重的硬性要求）
+# torch 的构建版本决定设备口径（本项目不在代码里强制设备）：
+#   - CPU 版（+cpu 后缀）→ 全程纯 CPU，省 2-3GB 磁盘/下载
+#   - CUDA 版（pypi 默认，不指定 index-url 即装到）→ MinerU/bge 自动用 GPU
+# 两种都满足本仓库 torch>=2.6 的要求（transformers 5.x 加载权重的硬性要求）
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
 pip install -r requirements.txt -r requirements-ml.txt
 
@@ -78,7 +85,7 @@ cp config/.env.example config/.env
 # 编辑 config/.env：
 #   GLM_API_KEY=<你的智谱密钥，必填>
 #   DATABASE_URL 默认指向本机 MySQL（见第 4 步）
-#   BGE_DEVICE=cpu 强制纯 CPU
+#   BGE_DEVICE=cpu 强制 bge 走 CPU（不设则自动检测：有 CUDA torch 即用 GPU）
 ```
 
 GLM 密钥在 [open.bigmodel.cn](https://open.bigmodel.cn) 注册获取。
@@ -138,13 +145,21 @@ cd frontend && npm run dev
 ```bash
 conda create -n mineru python=3.10 -y
 conda run -n mineru pip install -U "mineru[core,api]" -i https://pypi.tuna.tsinghua.edu.cn/simple
-# 启动常驻 API 服务（pipeline 后端，纯 CPU 可用，首次调用自动下载模型 ~4.6G）
+# 启动常驻 API 服务（pipeline 后端，CPU/GPU 自适应——环境装的是 CUDA torch 就自动上
+# GPU；首次调用自动下载模型 ~4.6G）
 conda run -n mineru mineru-api --host 127.0.0.1 --port 8899
 # 然后确认 .env: MINERU_API_URL=http://127.0.0.1:8899  MINERU_BACKEND=pipeline
 ```
 
-> CPU 性能参考：文本层 2 页 PDF ≈ 2 秒；扫描版 ≈ 0.6 秒/页。
-> 不需要 vllm——`vlm-engine` 后端才需要（GPU 场景），纯 CPU 用 `pipeline`。
+> **性能参考（49 页 / 11.3MB 扫描件实测，按设备分档）**：
+> - **GPU**（RTX 3080 Ti / torch cu130）：OCR 推理 ~28s（≈0.6 秒/页；历史版本 README
+>   的"0.6 秒/页"即此 GPU 口径，端到端含 GLM 题名审核约 52s）
+> - **多核 x86 CPU**（16 核/64GB 基线）：扫描件单文件 30–90 秒；文本层 2 页 PDF ≈ 2 秒
+> - **低配额容器**（≤8 核上限，如 2核请求/8核上限的 K8s/ARM64）：同类扫描件可达
+>   **10 分钟级**——网关超时与容量务必按目标环境实测标定，勿沿用 GPU 口径数值
+>
+> 不需要 vllm——`vlm-engine` 后端才需要；`pipeline` 后端 CPU/GPU 通吃（设备随 torch
+> 构建自适应）。
 
 ### 7. 验证
 
@@ -188,15 +203,21 @@ semantic_toolkit/
 
 ---
 
-## 五、纯 CPU 运行说明
+## 五、设备口径（CPU / GPU 自适应）
 
-- `BGE_DEVICE=cpu`：bge 编码器全部走 CPU（`clc_retriever`/`m3_encoder`/`clc_index_builder`
-  三处统一读取该变量）
-- 依赖安装 CPU 版 torch（`--index-url https://download.pytorch.org/whl/cpu`），不装 CUDA
+本项目**不在代码里强制设备**——设备由环境里的 torch 构建决定：
+
+- **装 CPU 版 torch**（`--index-url https://download.pytorch.org/whl/cpu`）：全程纯 CPU，
+  bge 编码与 MinerU pipeline 都在 CPU 上跑；
+- **装 CUDA 版 torch**（pypi 默认）：MinerU pipeline 启动时 `torch.cuda.is_available()`
+  为真即自动把模型放上 GPU（服务日志可见 `GPU Memory: ...`），bge 同理自动切 CUDA，
+  **无需改任何配置**；强制压回 CPU 可设 `BGE_DEVICE=cpu`（`clc_retriever`/`m3_encoder`/
+  `clc_index_builder` 三处统一读取）或启动 mineru-api 前 `CUDA_VISIBLE_DEVICES=""`。
 - PDF 解析三级降级链：`paper_abstract_extractor 规则包（可选）→ PyMuPDF 文本层 + 正则
   （毫秒级）→ MinerU 结构化解析（扫描件兜底）→ pdfplumber 保底`
-- 性能参考（15 核 CPU）：文本类功能 2-10 秒（大头是 GLM 调用）；CLC 分类含向量编码约 12 秒；
-  扫描版 PDF OCR 约 0.6 秒/页
+- 性能参考（分档，扫描件为 49 页/11.3MB 实测）：GPU（3080 Ti）文本类功能 2-10 秒
+  （大头是 GLM 调用）、扫描版 OCR ≈0.6 秒/页、CLC 分类含向量编码约 12 秒；
+  16 核 CPU 扫描件单文件 30–90 秒；≤8 核低配额容器可达 10 分钟级（网关超时按实测标定）
 
 ---
 
