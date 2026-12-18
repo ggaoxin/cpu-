@@ -1395,12 +1395,230 @@ class StructuredReviewEngine:
         )
         return {"title": f"{topic}结构化综述", "overview": overview, "sections": sections}
 
+    def _perf_run(
+        self,
+        documents: Sequence[ReviewDocument],
+        topic: str,
+    ) -> Optional[Dict[str, Any]]:
+        """性能版单次调用路径（2026-12-16 用户定稿："能跑通即可"，质量允许下降）。
+
+        完整版是"逐篇问题抽取→聚类→逐方法组进展归纳→逐章报告生成"多轮链路
+        （实测 13.8 次 GLM/19.2s）。性能版整批题名+文本截断一次进单个 prompt，
+        直接产出"研究方向→方法→进展"三层骨架，其余（证据定位、树/簇组装、
+        报告章节、趋势热点统计）全部本地完成，输出结构与完整版同构。
+        单次调用失败返回 None（上层落回完整路径，性能版不牺牲可用性）。
+        """
+        if self.glm is None or not documents:
+            return None
+        doc_list = list(documents)
+        lines = []
+        for i, doc in enumerate(doc_list, start=1):
+            title = str(doc.title or "")[:50]
+            text = str(doc.text or "")[:280].replace("\n", " ")
+            lines.append(f"[{i}]「{mark_untrusted(title)}」{mark_untrusted(text)}")
+        system = (
+            "你是科技文献综述专家。下面是围绕主题的全部文献（题名+摘要截断），"
+            f"一次产出结构化综述骨架。主题：{mark_untrusted(str(topic or ''))}\n"
+            "归纳 2-5 个研究方向（directions）；每个方向给研究问题句（question，"
+            "优先原文句）、1-3 个方法（method，优先原文句）与该方法的研究进展句"
+            "（progress，优先原文结果句）；doc=该条来自的文献序号。\n"
+            '只输出JSON：{"data":{"directions":[{"label":"方向名(12字内)",'
+            '"question":"...","methods":[{"method":"...","doc":1,'
+            '"progress":"..."}]}]}}'
+        )
+        try:
+            response = self.glm.chat_json(
+                system, "\n".join(lines), temperature=0.0, timeout=120.0, max_tokens=2000)
+        except Exception as _e:  # noqa: BLE001
+            logger.warning("perf 综述单次调用失败，落回完整路径：%s", _e)
+            return None
+        data = response.get("data", response) if isinstance(response, dict) else {}
+        directions = data.get("directions") if isinstance(data, dict) else None
+        if not isinstance(directions, list) or not directions:
+            logger.warning("perf 综述单次调用返回无 directions，落回完整路径：%s",
+                           str(response)[:200])
+            return None
+
+        document_map = {item.document_id: item for item in doc_list}
+        doc_ids = [item.document_id for item in doc_list]
+
+        def _doc_id(ref: Any) -> str:
+            try:
+                idx = int(str(ref).strip()) - 1
+            except (TypeError, ValueError):
+                idx = 0
+            return doc_ids[idx] if 0 <= idx < len(doc_ids) else (doc_ids[0] if doc_ids else "")
+
+        def _register_evidence(quote: str, doc_id: str, eid: str, nodes: set) -> Optional[str]:
+            """本地证据注册：引文在原文 find 定位（找不到位置记 0），可溯源。"""
+            doc = document_map.get(doc_id)
+            if doc is None or not str(quote or "").strip():
+                return None
+            quote = str(quote).strip()
+            start = doc.text.find(quote[:min(len(quote), 40)])
+            if start < 0:
+                start = 0
+            evidence = ReviewEvidence(
+                evidence_id=eid, document_id=doc_id, quote=quote,
+                start=start, end=start + len(quote), source_section="全文")
+            evidence_values[eid] = evidence
+            evidence_nodes[eid].update(nodes)
+            return eid
+
+        evidence_values: Dict[str, ReviewEvidence] = {}
+        evidence_nodes: Dict[str, set] = defaultdict(set)
+        tree: List[Dict[str, Any]] = []
+        cluster_rows: List[Dict[str, Any]] = []
+        method_sequence = 0
+        for qi, item in enumerate(directions, start=1):
+            if not isinstance(item, Mapping):
+                continue
+            label = _clean(item.get("label"))[:30] or f"研究方向{qi}"
+            question = _clean(item.get("question"))[:200]
+            question_id = f"RQ-{qi:02d}"
+            methods: List[Dict[str, Any]] = []
+            method_docs: List[str] = []
+            raw_methods = item.get("methods") or []
+            for m in raw_methods[:4]:
+                if not isinstance(m, Mapping):
+                    continue
+                method_text = _clean(m.get("method"))[:200]
+                if not method_text:
+                    continue
+                method_sequence += 1
+                method_id = f"M-{method_sequence:02d}"
+                doc_id = _doc_id(m.get("doc"))
+                eid = _register_evidence(
+                    method_text, doc_id, f"EV-M{method_sequence:02d}",
+                    {question_id, method_id})
+                progress_text = _clean(m.get("progress"))[:200]
+                progress_rows = []
+                if progress_text:
+                    _register_evidence(
+                        progress_text, doc_id, f"EV-P{method_sequence:02d}",
+                        {question_id, method_id})
+                    progress_rows.append({
+                        "progress_id": f"{method_id}-P1",
+                        "summary": progress_text,
+                        "conclusion": progress_text[:120],
+                        "source_ids": [doc_id] if doc_id else [],
+                        "source_evidence": [],
+                        "evidence_sentences": [],
+                    })
+                methods.append({
+                    "method_id": method_id,
+                    "method": method_text,
+                    "source_ids": [doc_id] if doc_id else [],
+                    "evidence_ids": [eid] if eid else [],
+                    "progress": progress_rows,
+                })
+                if doc_id:
+                    method_docs.append(doc_id)
+            if not methods:
+                continue
+            q_eid = _register_evidence(question or label, method_docs[0] if method_docs else "",
+                                       f"EV-Q{qi:02d}", {question_id}) if (question or label) else None
+            document_ids = list(dict.fromkeys(method_docs))
+            tree.append({
+                "question_id": question_id,
+                "research_question": label,
+                "question_summary": question or label,
+                "document_count": len(document_ids),
+                "document_ids": document_ids,
+                "evidence_ids": [q_eid] if q_eid else [],
+                "methods": methods,
+            })
+            cluster_rows.append({
+                "cluster_id": f"PC-{qi:03d}",
+                "label": label,
+                "summary": question or label,
+                "question_count": len(methods),
+                "document_count": len(document_ids),
+                "document_ids": document_ids,
+                "research_questions": [question or label],
+                "evidence_ids": [q_eid] if q_eid else [],
+                "cohesion": None,
+            })
+        if not tree:
+            logger.warning("perf 综述本地组装后 tree 为空（directions=%d）", len(directions))
+            return None
+
+        evidence_index = []
+        for evidence_id, evidence in evidence_values.items():
+            document = document_map[evidence.document_id]
+            evidence_index.append({
+                "evidence_id": evidence_id,
+                "document_id": evidence.document_id,
+                "title": document.title,
+                "source_section": evidence.source_section,
+                "evidence_excerpt": evidence.quote,
+                "quote": evidence.quote,
+                "start": evidence.start,
+                "end": evidence.end,
+                "supported_nodes": sorted(evidence_nodes[evidence_id]),
+            })
+        # 报告本地组装（性能版不再逐章调 LLM 写作）
+        sections = []
+        for index, cluster in enumerate(cluster_rows, start=1):
+            tnode = tree[index - 1]
+            content_parts = [str(cluster["summary"])]
+            for m in tnode["methods"]:
+                content_parts.append(f"方法：{m['method']}")
+                for p in m["progress"]:
+                    content_parts.append(f"进展：{p['summary']}")
+            sections.append({
+                "section_id": f"SEC-{index:02d}",
+                "cluster_id": str(cluster["cluster_id"]),
+                "title": str(cluster["label"]),
+                "content": "；".join(content_parts),
+                "evidence_ids": list(cluster.get("evidence_ids", [])),
+            })
+        report = {
+            "title": f"{topic}结构化综述",
+            "overview": (
+                f"本报告围绕“{topic}”组织{len(cluster_rows)}个研究方向；"
+                "性能测试版：章节内容由方法与进展要点本地组装。"
+            ),
+            "sections": sections,
+        }
+        trend_hotspot = self._trend_hotspot_distribution(doc_list, cluster_rows, topic)
+        return {
+            "topic": topic,
+            "document_count": len(doc_list),
+            "tree": tree,
+            "cluster_induction_results": {
+                "cluster_count": len(cluster_rows),
+                "clusters": cluster_rows,
+                "induction_basis": "性能测试版：单次调用方向归纳",
+                "diagnostics": {"edition": "perf"},
+            },
+            "structured_report": report,
+            "trend_hotspot_distribution": trend_hotspot,
+            "evidence_index": evidence_index,
+            "statistics": {
+                "document_count": len(doc_list),
+                "research_question_count": len(tree),
+                "method_count": sum(len(item["methods"]) for item in tree),
+                "evidence_sentence_count": len(evidence_index),
+                "trend_hotspot_status": (
+                    "computed" if trend_hotspot["hotspots"] else "no_publish_years"
+                ),
+            },
+        }
+
     def run(
         self,
         documents: Sequence[ReviewDocument],
         topic: str,
         requested_k: Optional[int] = None,
     ) -> Dict[str, Any]:
+        # 性能版分支（2026-12-16）：单次调用直出三层骨架，本地组装同构输出；
+        # 失败自动落回完整路径
+        from config.settings import settings as _ed_settings
+        if getattr(_ed_settings, "EDITION", "full") == "perf":
+            perf_result = self._perf_run(documents, topic)
+            if perf_result is not None:
+                return perf_result
         candidates = self.extract_candidates(documents, topic)
         clusters, diagnostics = self.cluster_candidates(
             candidates, topic, requested_k, document_count=len(documents))

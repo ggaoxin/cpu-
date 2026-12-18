@@ -1282,6 +1282,62 @@ def _task_anchored_groups(glm_client, papers, moves, axis, encoder,
 
 
 
+def _perf_direct_groups(glm_client, papers, selected_axis, target_k=None) -> List[Dict[str, Any]]:
+    """性能版单次直出分组（2026-12-16 用户定稿："能跑通即可"，质量允许下降）。
+
+    题名+摘要截断一次性给全，单次 GLM 直接产出簇划分+轴感知簇名——不做语步
+    提取/任务锚定/逐对裁决/独立命名（完整版 13.8 次调用的大头全砍）。轴感知
+    命名铁律并入本 prompt。未覆盖的文献本地补单列簇，保证全量文档有归属。
+    失败返回 []（上层自动落回完整路径，性能版不牺牲可用性）。
+    """
+    spec = AXIS_PROMPTS.get(selected_axis, AXIS_PROMPTS["technical"])
+    lines = []
+    for i, p in enumerate(papers):
+        title = str(p.get("title") or f"DOC{i + 1}")[:40]
+        abst = str(p.get("abstract") or p.get("text") or p.get("full_text") or "")[:160]
+        lines.append(f"[{i + 1}]「{mark_untrusted(title)}」{mark_untrusted(abst)}")
+    system = (
+        "你是科技文献聚类专家。下面是全部文献的题名与摘要，按"
+        + spec["criterion"] + "直接分组。\n"
+        + spec["naming"] + "\n"
+        "同一簇 = 核心技术路线（或应用场景）实质相同；孤立文献可单列成簇。\n"
+        '只输出JSON：{"groups":[{"name":"簇名（10字内）","docs":[文献编号,...],'
+        '"keywords":["关键词1","关键词2","关键词3"]}]}\n'
+        "keywords：3 个该簇文献的专业术语，" + spec["keywords_rule"]
+    )
+    if target_k:
+        system += f"\n用户要求类簇数量约为 {target_k} 个（允许±1 浮动）。"
+    try:
+        raw = glm_client.chat_json(system, mark_untrusted("\n".join(lines)),
+                                   temperature=0.0, timeout=120.0, max_tokens=1200)
+    except Exception:  # noqa: BLE001
+        return []
+    if isinstance(raw, dict) and isinstance(raw.get("data"), dict):
+        raw = raw["data"]
+    groups: List[Dict[str, Any]] = []
+    seen = set()
+    index_map = _doc_index_map(papers)
+    for g in ((raw or {}).get("groups") if isinstance(raw, dict) else []) or []:
+        if not isinstance(g, dict):
+            continue
+        name = _clean_text(g.get("name"))[:40]
+        indices = []
+        for x in (g.get("docs") or []):
+            idx = _parse_doc_ref(x, len(papers), index_map)
+            if idx is not None and idx not in seen and name:
+                seen.add(idx)
+                indices.append(idx)
+        keywords = [_clean_text(k)[:60] for k in (g.get("keywords") or []) if _clean_text(k)][:5]
+        if indices:
+            groups.append({"name": name, "indices": indices, "keywords": keywords})
+    # 未被覆盖的文献本地补单列簇（全量文档必须有归属，接口结构完整性优先）
+    for i in range(len(papers)):
+        if i not in seen:
+            groups.append({"name": str(papers[i].get("title") or f"DOC{i + 1}")[:14],
+                           "indices": [i], "keywords": []})
+    return groups
+
+
 def run_move_aligned_clustering(papers, *, selected_axis, glm_client, encoder=None,
                                 anchor_docs=None, cluster_count=None,
                                 algorithm=None, language_type="auto") -> Dict[str, Any]:
@@ -1297,83 +1353,96 @@ def run_move_aligned_clustering(papers, *, selected_axis, glm_client, encoder=No
     representative_terms/members（members 供 phrase_sets/标签生成）。
     """
     n = len(papers)
-    # 语步前移（2026-11-04 甲方响应时间优化）：预解析阶段已提取的语步直接
-    # 取用（跳过 30+ 秒的 LLM 批量提取）；任一篇缺 _moves 则整体走原路径
-    _pre = [p.get("_moves") for p in papers]
-    if all(isinstance(m, dict) and m for m in _pre) and len(_pre) == n:
-        moves = _pre
+    # 性能版分支（2026-12-16 定稿）：单次 GLM 直出分组——跳过语步提取与全部
+    # 分组/命名中间轮次；锚点引导或显式算法时不适用（保留原行为）；失败自动
+    # 落回完整路径。语步以空结构占位（后续组装仅用于代表词兜底与投影兜底）。
+    groups: List[Dict[str, Any]] = []
+    method = ""
+    from config.settings import settings as _ed_settings
+    if getattr(_ed_settings, "EDITION", "full") == "perf" and not anchor_docs \
+            and (not algorithm or algorithm == "auto"):
+        groups = _perf_direct_groups(glm_client, papers, selected_axis, cluster_count)
+        method = "perf_single_call" if groups else ""
+    if groups:
+        moves = [{"研究方法": [], "研究背景": []} for _ in papers]
     else:
-        moves = extract_moves_batch(papers, glm_client)
+        # 语步前移（2026-11-04 甲方响应时间优化）：预解析阶段已提取的语步直接
+        # 取用（跳过 30+ 秒的 LLM 批量提取）；任一篇缺 _moves 则整体走原路径
+        _pre = [p.get("_moves") for p in papers]
+        if all(isinstance(m, dict) and m for m in _pre) and len(_pre) == n:
+            moves = _pre
+        else:
+            moves = extract_moves_batch(papers, glm_client)
     # 题名不做解析（2026-09-06 用户定调）：文件模式 title=文件名（1.pdf），
     # 文本模式 title=用户手动填写的题名——直接使用，不从全文/摘要提取
     # （提取会把作者名/邮箱/摘要头当题目，反而引入干扰）
 
-    groups: List[Dict[str, Any]] = []
-    method = ""
-    if algorithm and algorithm != "auto":
-        # 显式算法路径（2026-10-09 用户定稿）：kmeans/spectral/agglomerative
-        # （hierarchical 同算法）/hdbscan 真实生效，质量低于 LLM 语义分组（参数
-        # 可用性优先）；用户上传类目同步改向量归类，不再调 LLM 归类。
-        if encoder is None:
-            raise ValueError("clustering_algorithm_type 指定算法依赖向量编码器（当前不可用），请选择 auto(自动选择)。")
-        if cluster_count == 1:
-            # 单簇的语义字段也必须是内容而非参数说明（2026-11-09 甲方问题修复）：
-            # 此前 name=配置说明串"单一类簇（用户指定类簇数量=1）"、keywords 空，
-            # 直接进 topic_name；短语为空时归一化层还会把 topic_name 兜底进
-            # representative_terms——语义字段里全是参数说明。改为 LLM 生成语义
-            # 簇名+关键词（概括全量文献的共同主题），失败时保留中性形状名
-            groups = [{"name": "单一类簇", "indices": list(range(n)), "keywords": []}]
-            _name_fallback_groups(glm_client, papers, groups, moves,
-                                  language_type=language_type)
-            method = "single_cluster_requested"
-        elif anchor_docs:
-            groups = _vector_anchor_groups(papers, moves, anchor_docs, selected_axis,
-                                           glm_client, encoder, algorithm, cluster_count)
-            method = f"vector_anchor_{algorithm}" if groups else ""
-        if not groups:
-            groups = _vector_cluster(papers, moves, selected_axis, encoder,
-                                     algorithm, fixed_k=cluster_count)
-            method = f"vector_{algorithm}"
-    else:
-        if anchor_docs:
-            # 锚点引导：用户类目为种子，语步级归类（方法对方法 / 场景对场景）
-            groups = anchor_guided_groups(papers, moves, anchor_docs, selected_axis, glm_client, encoder)
-            method = "llm_anchor_guided_grouping" if groups else ""
-        if not groups:
-            # 用户指定单一类簇（k=1）：LLM 按语义分组必然产出多簇（综述粒度，k=1 语义
-            # 上不可达——2026-10-09 实测要求 1 得 5），直接确定性输出全量单簇，保证
-            # 参数被忠实执行（锚点路径优先于本规则：用户上传类目时以类目为准）。
-            # 语义字段修复同显式算法路径（2026-11-09）：LLM 语义簇名+关键词，
-            # 不再把参数说明串写进 topic_name/representative_terms
+    if not groups:
+        if algorithm and algorithm != "auto":
+            # 显式算法路径（2026-10-09 用户定稿）：kmeans/spectral/agglomerative
+            # （hierarchical 同算法）/hdbscan 真实生效，质量低于 LLM 语义分组（参数
+            # 可用性优先）；用户上传类目同步改向量归类，不再调 LLM 归类。
+            if encoder is None:
+                raise ValueError("clustering_algorithm_type 指定算法依赖向量编码器（当前不可用），请选择 auto(自动选择)。")
             if cluster_count == 1:
+                # 单簇的语义字段也必须是内容而非参数说明（2026-11-09 甲方问题修复）：
+                # 此前 name=配置说明串"单一类簇（用户指定类簇数量=1）"、keywords 空，
+                # 直接进 topic_name；短语为空时归一化层还会把 topic_name 兜底进
+                # representative_terms——语义字段里全是参数说明。改为 LLM 生成语义
+                # 簇名+关键词（概括全量文献的共同主题），失败时保留中性形状名
                 groups = [{"name": "单一类簇", "indices": list(range(n)), "keywords": []}]
                 _name_fallback_groups(glm_client, papers, groups, moves,
-                                      language_type=language_type, axis=selected_axis)
+                                      language_type=language_type)
                 method = "single_cluster_requested"
-            elif USE_TASK_ANCHORED_GROUPING:
-                # 三段式任务锚定分组（2026-10-20 晚）：粒度=数值阈值而非提示词
-                # 措辞；任何失败返回 [] 自动落回下方老路径
-                groups = _task_anchored_groups(glm_client, papers, moves, selected_axis,
-                                               encoder, cluster_count=cluster_count)
-                method = "task_anchored_grouping_v1" if groups else ""
-            if not groups and n <= BATCH_SIZE:
-                groups = _group_once(glm_client, papers, moves, selected_axis, target_k=cluster_count)
-                method = "llm_move_aligned_grouping"
-            elif not groups:
-                batches = [papers[i:i + BATCH_SIZE] for i in range(0, n, BATCH_SIZE)]
-                moves_batches = [moves[i:i + BATCH_SIZE] for i in range(0, n, BATCH_SIZE)]
-                with ThreadPoolExecutor(max_workers=3) as pool:
-                    batch_groups = list(pool.map(
-                        lambda args: _group_once(glm_client, args[0], args[1], selected_axis, target_k=cluster_count),
-                        zip(batches, moves_batches)))
-                groups = _merge_batches(glm_client, batch_groups, BATCH_SIZE, target_k=cluster_count) if all(batch_groups) else []
-                method = "llm_move_aligned_grouping"
-        if not groups and encoder is not None:
-            groups = _vector_fallback(papers, moves, selected_axis, encoder, fixed_k=cluster_count)
-            method = "move_vector_fallback"
-            _name_fallback_groups(glm_client, papers, groups, moves, axis=selected_axis)
-    # 直采路径 language_type=en 时重命名（深度聚类给的是中文簇名）
-    if groups and glm_client and language_type == "en":
+            elif anchor_docs:
+                groups = _vector_anchor_groups(papers, moves, anchor_docs, selected_axis,
+                                               glm_client, encoder, algorithm, cluster_count)
+                method = f"vector_anchor_{algorithm}" if groups else ""
+            if not groups:
+                groups = _vector_cluster(papers, moves, selected_axis, encoder,
+                                         algorithm, fixed_k=cluster_count)
+                method = f"vector_{algorithm}"
+        else:
+            if anchor_docs:
+                # 锚点引导：用户类目为种子，语步级归类（方法对方法 / 场景对场景）
+                groups = anchor_guided_groups(papers, moves, anchor_docs, selected_axis, glm_client, encoder)
+                method = "llm_anchor_guided_grouping" if groups else ""
+            if not groups:
+                # 用户指定单一类簇（k=1）：LLM 按语义分组必然产出多簇（综述粒度，k=1 语义
+                # 上不可达——2026-10-09 实测要求 1 得 5），直接确定性输出全量单簇，保证
+                # 参数被忠实执行（锚点路径优先于本规则：用户上传类目时以类目为准）。
+                # 语义字段修复同显式算法路径（2026-11-09）：LLM 语义簇名+关键词，
+                # 不再把参数说明串写进 topic_name/representative_terms
+                if cluster_count == 1:
+                    groups = [{"name": "单一类簇", "indices": list(range(n)), "keywords": []}]
+                    _name_fallback_groups(glm_client, papers, groups, moves,
+                                          language_type=language_type, axis=selected_axis)
+                    method = "single_cluster_requested"
+                elif USE_TASK_ANCHORED_GROUPING:
+                    # 三段式任务锚定分组（2026-10-20 晚）：粒度=数值阈值而非提示词
+                    # 措辞；任何失败返回 [] 自动落回下方老路径
+                    groups = _task_anchored_groups(glm_client, papers, moves, selected_axis,
+                                                   encoder, cluster_count=cluster_count)
+                    method = "task_anchored_grouping_v1" if groups else ""
+                if not groups and n <= BATCH_SIZE:
+                    groups = _group_once(glm_client, papers, moves, selected_axis, target_k=cluster_count)
+                    method = "llm_move_aligned_grouping"
+                elif not groups:
+                    batches = [papers[i:i + BATCH_SIZE] for i in range(0, n, BATCH_SIZE)]
+                    moves_batches = [moves[i:i + BATCH_SIZE] for i in range(0, n, BATCH_SIZE)]
+                    with ThreadPoolExecutor(max_workers=3) as pool:
+                        batch_groups = list(pool.map(
+                            lambda args: _group_once(glm_client, args[0], args[1], selected_axis, target_k=cluster_count),
+                            zip(batches, moves_batches)))
+                    groups = _merge_batches(glm_client, batch_groups, BATCH_SIZE, target_k=cluster_count) if all(batch_groups) else []
+                    method = "llm_move_aligned_grouping"
+            if not groups and encoder is not None:
+                groups = _vector_fallback(papers, moves, selected_axis, encoder, fixed_k=cluster_count)
+                method = "move_vector_fallback"
+                _name_fallback_groups(glm_client, papers, groups, moves, axis=selected_axis)
+    # 直采路径 language_type=en 时重命名（深度聚类给的是中文簇名）；性能版
+    # 单次路径已带轴感知命名，不再追加重命名调用
+    if groups and glm_client and language_type == "en" and not method.startswith("perf_"):
         _name_fallback_groups(glm_client, papers, groups, moves, language_type="en",
                               axis=selected_axis)
     if not groups:

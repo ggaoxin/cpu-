@@ -461,7 +461,14 @@ def execute_deep_clustering(
     # 每篇 LLM 摘要（2026-09-06 用户定调：存汇总内容而非全文）——并发生成，
     # 单篇失败回退到聚类已提取的语步句汇总，绝不落空
     try:
-        summaries = _llm_document_summaries(papers, glm_client)
+        from application.service.semantic_service import perf_edition
+        if perf_edition():
+            # 性能版：摘要本地截取（摘要前100字），省一轮批量 LLM 调用
+            summaries = [str((p.get("abstract") or p.get("text")
+                              or p.get("full_text") or p.get("title") or ""))[:100].strip()
+                         for p in papers]
+        else:
+            summaries = _llm_document_summaries(papers, glm_client)
     except Exception:  # noqa: BLE001
         summaries = [""] * n
     documents = [{
@@ -615,24 +622,31 @@ def execute_deep_clustering(
         )
         quality["silhouette_score"] = None  # 已弃用：轮廓系数量向量几何，不度量语义分组
         quality.pop("silhouette_score", None)
-        try:
-            raw_m = glm_client.chat_json(metrics_system, mark_untrusted("\n".join(cluster_lines)),
-                                         temperature=0.0, timeout=120.0, max_tokens=1500)
-            if isinstance(raw_m, dict) and isinstance(raw_m.get("data"), dict):
-                raw_m = raw_m["data"]
-            coh_map = {}
-            for item in ((raw_m or {}).get("coherence") if isinstance(raw_m, dict) else []) or []:
-                if isinstance(item, dict) and item.get("cluster") is not None:
-                    try:
-                        coh_map[int(item["cluster"]) - 1] = max(0.0, min(1.0, float(item.get("score", 0))))
-                    except (TypeError, ValueError):
-                        continue
-            for ci, c in enumerate(clusters):
-                if ci in coh_map:
-                    c.setdefault("feature_statistics", {})
-                    c["feature_statistics"]["semantic_coherence"] = round(coh_map[ci], 3)
-        except Exception:  # noqa: BLE001
-            logger.warning("LLM 语义指标评估失败", exc_info=True)
+        from application.service.semantic_service import perf_edition as _pe
+        if _pe():
+            # 性能版：跳过簇质量 LLM 评估调用——语义连贯度置空（结构不变）
+            for c in clusters:
+                c.setdefault("feature_statistics", {})
+                c["feature_statistics"]["semantic_coherence"] = None
+        else:
+            try:
+                raw_m = glm_client.chat_json(metrics_system, mark_untrusted("\n".join(cluster_lines)),
+                                             temperature=0.0, timeout=120.0, max_tokens=1500)
+                if isinstance(raw_m, dict) and isinstance(raw_m.get("data"), dict):
+                    raw_m = raw_m["data"]
+                coh_map = {}
+                for item in ((raw_m or {}).get("coherence") if isinstance(raw_m, dict) else []) or []:
+                    if isinstance(item, dict) and item.get("cluster") is not None:
+                        try:
+                            coh_map[int(item["cluster"]) - 1] = max(0.0, min(1.0, float(item.get("score", 0))))
+                        except (TypeError, ValueError):
+                            continue
+                for ci, c in enumerate(clusters):
+                    if ci in coh_map:
+                        c.setdefault("feature_statistics", {})
+                        c["feature_statistics"]["semantic_coherence"] = round(coh_map[ci], 3)
+            except Exception:  # noqa: BLE001
+                logger.warning("LLM 语义指标评估失败", exc_info=True)
         # 质量指标口径与弹窗/响应示例完全一致（2026-09-06 用户定调）：
         # 汇总卡只展示 簇数 + 簇内平均相似度——类间区分度/综述可用率/簇规模
         # 等派生指标已从弹窗删除，真实响应不再输出

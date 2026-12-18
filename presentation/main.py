@@ -167,6 +167,7 @@ def create_app() -> FastAPI:
             "llm_required_for_model_tools": True,
             "llm_required_at_startup": settings.GLM_REQUIRED_AT_STARTUP,
             "llm_model": settings.GLM_MODEL,
+            "edition": settings.EDITION,
             "database": db,
         }
 

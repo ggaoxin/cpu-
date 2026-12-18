@@ -31,6 +31,14 @@ from domain.value_object.text_input import MultiTextInput, TextInput
 logger = logging.getLogger(__name__)
 
 
+def perf_edition() -> bool:
+    """性能测试版判定（2026-12-16 用户定稿）：SEMANTIC_EDITION=perf 时各工具走
+    单次 GLM 调用+本地组装的轻路径；质量允许下降（"能跑通即可"），接口与输出
+    结构保持兼容。默认 full=完整精度版（多次复核链路，正式生产行为不变）。"""
+    from config.settings import settings as _s
+    return getattr(_s, "EDITION", "full") == "perf"
+
+
 def _number_or_default(value: Any, default: float) -> float:
     """Return a numeric score without inventing one when a malformed value is supplied."""
     if value in (None, ""):
@@ -502,6 +510,29 @@ class SemanticApplicationService(ISemanticService):
 
     def _system_prompt(self, rule: Any, request: SemanticRequest, *args: Any) -> str:
         base = rule.render_system_prompt(*args)
+        if perf_edition():
+            # 性能版：不注入资源上下文（CLC few-shot 等大块提示词是响应时间大头；
+            # 词典/词表类资源在各自工具内的确定性消费不受影响）
+            if "Chinese Library Classification" in base and len(base) > 2500:
+                # 跨语言 CLC 标引的 4800 字规则提示词 → 性能版精简版（保主分类=
+                # 应用领域/辅分类=方法学科的核心口径与输出 schema，砍长示例段，
+                # 2026-12-17：en 分类单次调用 6s 压到 5s 内的最后一根杠杆）
+                return (
+                    "You are an expert in the Chinese Library Classification (CLC) system. "
+                    "Classify the given English scientific paper.\n"
+                    "Core rules:\n"
+                    "- Main classification = the paper's APPLICATION DOMAIN (the field the "
+                    "study serves, e.g. R medicine, T engineering, S agriculture, F economics).\n"
+                    "- Auxiliary classification = the METHOD/TECHNOLOGY discipline "
+                    "(e.g. TP computer science/AI, O1 mathematics).\n"
+                    "- Codes must be real CLC codes (e.g. TP311, R73, TM614, F291.1).\n"
+                    "- Output 1-3 combinations, best first, each with main_code, "
+                    "auxiliary_codes (0-1), confidence (0-1), reason (short).\n"
+                    'Output JSON: {"data":{"combinations":[{"main_code":"","main_name":"",'
+                    '"auxiliary_codes":[],"auxiliary_names":[],"confidence":0.9,'
+                    '"reason":""}],"selection_reason":"short"}}'
+                )
+            return base
         context = self._resource_context(request)
         if not context:
             return base
@@ -914,6 +945,8 @@ class SemanticApplicationService(ISemanticService):
                 if _author_kws:
                     _kws_for_match = _author_kws[:8]
                     _match_source = "文献自带关键词"
+                elif perf_edition():
+                        _kws_for_match = []  # 性能版：跳过关键词提取调用（映射通道降级）
                 else:
                     try:
                         _kwd = self._glm.chat_json(
@@ -1054,7 +1087,8 @@ class SemanticApplicationService(ISemanticService):
             user_prompt += (
                 "\n\n【用户映射规则·术语对照】用户上传的映射规则给出以下标准中文表达，"
                 "分类判断时请优先按这些中文表达对应的类目理解原文：\n" + "\n".join(_lines))
-        data = self._glm.chat_json(system_prompt, user_prompt, timeout=120.0, max_tokens=1500)
+        data = self._glm.chat_json(system_prompt, user_prompt, timeout=120.0,
+                                   max_tokens=900 if perf_edition() else 1500)
         data = data.get("data", data) if isinstance(data, dict) else {}
 
         # 3. 检索 top-K（仅用于输出 rag_top_k_candidates + 兜底，不喂给 LLM；
@@ -1177,6 +1211,8 @@ class SemanticApplicationService(ISemanticService):
         #    文献归入目标类别的英文术语"并给标准中文译名，回原文校验防幻觉。
         def _pick_xl_pair(_t_code: str, _t_name: str, _used: set,
                           _avoid_concept: str = "") -> Dict[str, Any]:
+            if perf_edition():
+                return {}
             def _near_dup(a: str, b: str) -> bool:
                 """内容词重叠 ≥50% 视为同一概念变体（次分类不得复用主分类概念）"""
                 if not a or not b:
@@ -1414,6 +1450,10 @@ class SemanticApplicationService(ISemanticService):
         if not title:
             title = self._extract_paper_title(text)
         # 摘要+关键词：LLM提取
+        if perf_edition():
+            # 性能版：本地截取代替 LLM 提取（摘要=前400字，关键词=空——分类主调用仍有效）
+            _flat = re.sub(r"\s+", " ", text).strip()
+            return title, _flat[:400], []
         sysp = ("你是文献信息提取专家。从给定文献全文前3000字中提取摘要和关键词。\n"
                 "摘要：文献的核心内容概述（100-300字）\n"
                 "关键词：3-8个专业术语\n"
@@ -2179,8 +2219,11 @@ class SemanticApplicationService(ISemanticService):
                 "必须带具体应用场景，不能只重复关键词字面）。\n"
                 "Return JSON {data:[{keyword,weight,type,prob,scene}]}"
             )
+        if perf_edition():
+            system_prompt += "\n【性能模式】只输出前 8 个关键词，scene 不超过 10 字，prob 只保留两位小数。"
         data = self._glm.chat_json(system_prompt, user_prompt, timeout=60.0,
-                                   max_tokens=2400 if _merge_select else None,
+                                   max_tokens=(1100 if perf_edition()
+                                               else (2400 if _merge_select else None)),
                                    temperature=0.1)
         raw_kw = data.get("data", data) if isinstance(data, dict) else []
         if not isinstance(raw_kw, list):
@@ -2260,6 +2303,10 @@ class SemanticApplicationService(ISemanticService):
                 _sem_scores = {c["keyword"]: _merged_prob.get(c["keyword"], 0.5) for c in cleaned}
                 _merged_scenes = {c["keyword"]: _merged_scene[c["keyword"]]
                                   for c in cleaned if c["keyword"] in _merged_scene}
+            elif perf_edition():
+                # 性能版：跳过独立评分/场景轮（本地 0.5 中性分，结构不变）
+                _sem_scores = {c["keyword"]: 0.5 for c in cleaned}
+                _merged_scenes = {}
             else:
                 _sem_ctxs = {c["keyword"]: self._term_context(c["keyword"], searchable_text) for c in cleaned}
                 if is_en:
@@ -2512,7 +2559,9 @@ class SemanticApplicationService(ISemanticService):
             _en_ctxs = {c["keyword"]: self._term_context(c["keyword"], searchable_text) for c in cleaned}
             _en_scenes = {k: v for k, v in _merged_scenes.items() if k in _en_ctxs}
             _missing = [t for t in _en_terms if t not in _en_scenes]
-            if _missing:
+            if _missing and perf_edition():
+                _en_scenes.update({t: "" for t in _missing})  # 性能版：跳过场景重写 LLM 批调用
+            elif _missing:
                 _en_scenes.update(self._llm_scene_rewrite_batch(_missing, _en_ctxs, title))
             from infrastructure.rag.clc_retriever import clc_retriever as _clc_r
             # ① 批量定域（2026-10-14 两段式设计：术语→LLM 判领域→域内检索分类号）：
@@ -2522,7 +2571,7 @@ class SemanticApplicationService(ISemanticService):
             # 优化）；评分轮未覆盖的词（词典注入/补齐进来的）缺失时整体兜底一次
             _kw_domains = dict(_kw_domains_scoring or {}) if (is_en and _kw_domains_scoring) else {}
             _missing_dom = [t for t in _en_terms if t not in _kw_domains]
-            if _missing_dom:
+            if _missing_dom and not perf_edition():
                 _kw_domains.update(self._llm_keyword_domains(_missing_dom, _en_scenes, title))
             _dom_fallback_flags: Dict[str, bool] = {}
             _en_clc_map: Dict[str, Any] = {}
@@ -2589,7 +2638,11 @@ class SemanticApplicationService(ISemanticService):
                                           "candidates": _uniq})
                 except Exception:  # noqa: BLE001
                     continue
-            _batch_rerank = self._llm_rerank_clc_batch(_rerank_jobs)
+            if perf_edition():
+                _batch_rerank = {j["term"]: (0, max(0.45, float((j.get("candidates") or [{}])[0].get("score") or 0.45)))
+                                 for j in _rerank_jobs}
+            else:
+                _batch_rerank = self._llm_rerank_clc_batch(_rerank_jobs)
             for _kw, _uniq in _cand_by_term.items():
                 _chosen, _conf = _batch_rerank.get(_kw, (-1, 0.0))
                 if _chosen < 0 or _conf < 0.45:
@@ -2661,6 +2714,28 @@ class SemanticApplicationService(ISemanticService):
             _unmapped = [c["keyword"] for c in cleaned
                          if c["keyword"].casefold() not in _user_map_index
                          and c["keyword"] not in _en_clc_map]
+            if _unmapped and perf_edition():
+                # 性能版（2026-12-16 用户定稿）：分类号联动不走 LLM——本地 CLC 检索
+                # top-1 粗匹配落号（bge-m3 CPU 近邻），码真实存在、不返回空
+                try:
+                    _retr_p = self._resolve_clc_retriever(code, request, False)
+                    for _kw in _unmapped:
+                        _cands_p = _retr_p.retrieve(_kw, str(_en_ctxs.get(_kw, ""))[:200], [], k=1) or []
+                        if _cands_p:
+                            _e = _cands_p[0]
+                            _en_clc_map[_kw] = {
+                                "system": "CLC", "code": str(_e.get("clc_code") or ""),
+                                "user_term": _kw,
+                                "label": str(_e.get("clc_name") or ""),
+                                "classification_path": _e.get("path_names")
+                                                        or _e.get("classification_path") or [],
+                                "confidence": round(float(_e.get("score") or 0.5), 4),
+                                "mapping_engine": "perf_local_top1",
+                                "scene": "性能版本地粗匹配",
+                            }
+                except Exception:  # noqa: BLE001  检索不可用时跳过（保持未映射状态）
+                    logger.warning("perf 分类号本地粗匹配失败，跳过", exc_info=True)
+                _unmapped = []
             if _unmapped:
                 _sys_d = ("你是科技文献分类专家。为每个英文术语判断最贴切的中图法（CLC）"
                           "分类号。只输出JSON：{\"results\":[{\"term\":\"原术语\","
@@ -2747,7 +2822,22 @@ class SemanticApplicationService(ISemanticService):
                 # 科技文献分类的方法落号——GLM 读中文表达提分类号 + resolve_code
                 # 防幻觉校验，与 zh-classify 核心路径同构；实测中文词判断稳定准确，
                 # 无需英中混合检索绕路）
-                if _no_code:
+                if _no_code and perf_edition():
+                    # 性能版：中文锚定同样走本地 CLC top-1 粗匹配，码真实存在
+                    try:
+                        _retr_z = self._resolve_clc_retriever(code, request, False)
+                        for _label, _v in _no_code.items():
+                            _cz = _retr_z.retrieve(_label, "", [], k=1) or []
+                            if _cz:
+                                _apply_anchor(_v, {
+                                    "clc_code": str(_cz[0].get("clc_code") or ""),
+                                    "clc_name": str(_cz[0].get("clc_name") or ""),
+                                    "path_names": _cz[0].get("path_names")
+                                                  or _cz[0].get("classification_path") or [],
+                                }, "性能版本地粗匹配")
+                    except Exception:  # noqa: BLE001
+                        logger.warning("perf 中文锚定本地粗匹配失败", exc_info=True)
+                elif _no_code:
                     try:
                         _anchor = self._glm.chat_json(
                             "你是中图分类法（CLC）标引专家。为每个中文词给出最贴切的"
@@ -3767,8 +3857,8 @@ class SemanticApplicationService(ISemanticService):
 
         返回 (valid_domain 行, auto=True) 或 None（判断失败/超范围）。
         """
-        if not domain_list:
-            return None
+        if not domain_list or perf_edition():
+            return None  # 性能版：跳过领域自动判定调用（走内置全领域分类路径）
         lines = "\n".join(domain_list)
         sysp = ("你是科技文献领域判定专家。根据文献标题与摘要判断其所属专业领域，"
                 f"只能从下列领域中选择（禁止编造列表外的编号）：\n{lines}\n"
@@ -3831,11 +3921,20 @@ class SemanticApplicationService(ISemanticService):
             except (ValueError, TypeError):
                 pass
         auto_judged = False
-        if valid_domain is None and not domain_code:
+        if valid_domain is None and not domain_code and not perf_edition():
             # 未指定领域（2026-09-16 用户定调）：LLM 自动判断（范围固定在领域列表内）
             judged = self._judge_domain_code(title or "", abstract or "", domain_list)
             if judged:
                 valid_domain, auto_judged = judged
+        if valid_domain is None and perf_edition() and domain_list:
+            # 性能版（2026-12-17）：领域判定不走 LLM——本地按领域名与题名/摘要的
+            # 字符重合度粗判（重合度全零时取首个领域），保证跑通不报错
+            _hay = f"{title or ''}{abstract or ''}"
+            def _overlap(row: str) -> int:
+                _name = row.split(None, 1)[1] if len(row.split(None, 1)) > 1 else row
+                return sum(1 for ch in _name if ch in _hay)
+            valid_domain = max(domain_list, key=_overlap)
+            auto_judged = True
         if valid_domain is None:
             raise ValueError(
                 f"ac_domain 需在 params.domain_code 指定领域(01-34)或留空由系统自动判断，got '{domain_code}'")
@@ -4302,11 +4401,12 @@ class SemanticApplicationService(ISemanticService):
         # 覆盖两种 0：GLM 漏抽(raw=[]) 与 返了句被字面校验丢光；救回摇摆篇
         # （如英文 ML 论文有时抽"we explore…"有时漏抽），稳定空篇(摘要本无可识别 RQ)3 次后接受空。
         cleaned, dropped = [], []
-        for _attempt in range(3):
+        _rq_max_attempts = 1 if perf_edition() else 3  # 性能版：跳过空结果重试
+        for _attempt in range(_rq_max_attempts):
             cleaned, dropped = _llm_extract_once()
             if cleaned:
                 break
-            if _attempt < 2:
+            if _attempt < _rq_max_attempts - 1:
                 logger.info("rq-detect 结果为空,重试第 %d/3 次", _attempt + 2)
         # 情况2：PyMuPDF 取到内容但 LLM 没判出研究问题句 → 回退 mineru 重抽重判
         # （light 可能漏引言/RQ 段，mineru 全文能补；批量并发靠 /files group + PageBudgetPool）
@@ -4388,7 +4488,7 @@ class SemanticApplicationService(ISemanticService):
             logger.info("rq-detect 痛点/动机句过滤: 移除 %d 条", len(_pain_dropped))
             # 全滤空时定向重抽：user_prompt 追加显式提醒（GLM 非确定性下重抽常直接
             # 给出目标句）；仍全为痛点句则接受（该摘要或真无本文研究问题句）
-            if not cleaned:
+            if not cleaned and not perf_edition():
                 user_prompt += ("\n注意：主语为现有/传统方式且描述其缺陷症状的句子是动机/背景，"
                                 "不要抽取；只抽取陈述本文自身要解决/探究/实现什么的句子。"
                                 if not is_en else
@@ -4875,6 +4975,8 @@ class SemanticApplicationService(ISemanticService):
     def _summarize_sources_via_llm(self, out_moves: list, all_headings: list) -> None:
         """LLM 汇总整理各语步来源章节：清理 LaTeX 公式拘留、归并同一章节不同写法、
         按全文章节先后顺序排列、保留完整层级路径。只整理格式，不增删来源、不改语步归属。"""
+        if perf_edition():
+            return  # 性能版：跳过来源格式整理轮（保留原始来源）
         payload = [
             {"move_type": m["move_type"], "source_sections": m.get("source_sections") or []}
             for m in out_moves if (m.get("source_sections"))
@@ -4912,6 +5014,8 @@ class SemanticApplicationService(ISemanticService):
         （之前的实现让 LLM 返回 sources 字符串，会把"（二）研究内容：/3．研究目标"缩短成"（二）研究内容："）。
         若某语步全部候选被判不相关，保留原全部来源（避免误清空丢失溯源）。
         """
+        if perf_edition():
+            return  # 性能版：跳过相关性二次筛选轮
         candidates = [
             {"move_type": m["move_type"], "content": (m.get("content") or "")[:300],
              "candidate_sources": m.get("sources") or []}
@@ -5104,8 +5208,12 @@ class SemanticApplicationService(ISemanticService):
         n_units = 1  # 单调用=1，切块=块数
         mode = "single_call"
 
-        if len(full_text) <= FULL_TEXT_THRESHOLD:
+        if len(full_text) <= FULL_TEXT_THRESHOLD or perf_edition():
             # —— 短全文：单次直送 LLM，直接出归纳后的五类语步 ——
+            # 性能版（2026-12-16）：长文也强制走单调用（截断到阈值内），跳过
+            # 章节切块 map-reduce 的两轮调用——质量允许下降，结构不变
+            if perf_edition() and len(full_text) > FULL_TEXT_THRESHOLD:
+                full_text = full_text[:FULL_TEXT_THRESHOLD]
             logger.info("基金语步识别（全文单调用）：%d 字", len(full_text))
             d = self._glm.chat_json(
                 summary_prompt,
@@ -6141,9 +6249,13 @@ class SemanticApplicationService(ISemanticService):
         sysp = ("你是学术引用句识别专家。判断给定句子是否包含引用他人研究成果的表述（引用句）。"
                 "引用句是指引用、提及或参考他人工作的句子。"
                 "只输出JSON：{\"data\":{\"results\":[{\"sentence\":\"句子\",\"is_citation\":true}]}}")
-        confirmed = []
+        if perf_edition():
+            # 性能版（2026-12-16）：跳过不确定句的 LLM 确认轮（全收，质量允许下降）
+            confirmed = list(uncertain)
+        else:
+            confirmed = []
         batch_size = 10
-        for start in range(0, len(uncertain), batch_size):
+        for start in range(0, len(uncertain) if not perf_edition() else 0, batch_size):
             batch = uncertain[start:start + batch_size]
             sent_list = "\n".join([f"[{i}] {mark_untrusted(u['sentence'][:120])}" for i, u in enumerate(batch)])
             try:
@@ -6743,7 +6855,8 @@ class SemanticApplicationService(ISemanticService):
             except Exception as _e:  # noqa: BLE001  文件损坏/读取异常不影响主路径
                 logger.debug("概念定义 L2 缓存读取失败(key=%s…): %s", _key[:12], _e)
             _ds, _t1 = _extract_defs(src_text)
-            _ds, _t2 = _clean_sents(_ds)
+            # 性能版：跳过第二轮"去尾巴"清洗（本地截断代替），省一轮并发调用
+            _ds, _t2 = (_ds, 0) if perf_edition() else _clean_sents(_ds)
             _entry = (_ds, _t1 + _t2)
             with self._definition_cache_lock:
                 self._definition_result_cache[_key] = _entry
@@ -7872,6 +7985,16 @@ class SemanticApplicationService(ISemanticService):
                     _m = re.search(r"共识别\s*(\d+)\s*个实体", str(user_prompt))
                     _n_ent = int(_m.group(1)) if _m else 0
                     _budget = min(12000, 3000 + 120 * max(0, _n_ent - 20))
+                    if perf_edition():
+                        # 性能版：组合上下文截前 1500 字 + 输出字段精简 + 三元组限条
+                        #（输入输出双减；context 字段省略原句照抄——由本地按 head/tail
+                        # 定位回填，结构兼容，2026-12-17 三轮压缩）
+                        eff_text = eff_text[:1500]
+                        user_prompt = user_prompt[:3500] + (
+                            "\n【性能模式】最多输出 6 条关系三元组；每条只给 "
+                            "head/relation/tail/confidence 四个字段，不要输出 context/"
+                            "trigger/dependency_path 等其余字段，confidence 两位小数。")
+                        _budget = min(_budget, 1200)
                 data = self._glm.chat_json(system_prompt, user_prompt,
                                            temperature=0.0, timeout=120.0, max_tokens=_budget)
                 out = data.get("data", data) if isinstance(data, dict) else data
@@ -8212,8 +8335,9 @@ class SemanticApplicationService(ISemanticService):
                     _ent["context"] = _ctx
 
         # LLM 清洗语境片段（并发）：截取的 context 可能跨句/含期刊元数据/换行残留，
-        # 清洗只留含实体的核心语境（参考 concept-definition _clean_sents 并发模式）
-        if isinstance(out, list):
+        # 清洗只留含实体的核心语境（参考 concept-definition _clean_sents 并发模式）。
+        # 性能版（2026-12-16）：跳过整轮清洗调用，直接用本地截取的语境（结构不变）
+        if isinstance(out, list) and not perf_edition():
             _to_clean = [(i, _e) for i, _e in enumerate(out)
                         if isinstance(_e, dict) and _e.get("context")]
             if _to_clean:
@@ -8291,6 +8415,16 @@ class SemanticApplicationService(ISemanticService):
         if code in ('ner_research', 'ner_domain') and isinstance(out, list) and out \
                 and not (code == 'ner_research' and _std_index):
             _ents = [e for e in out if isinstance(e, dict) and e.get('mapping_source') != 'llm_inline']
+            if _ents and perf_edition():
+                # 性能版：跳过标准词独立批量 LLM——同轮 inline 标准词保留，其余
+                # 本地以实体原词回填（结构非空、状态标内置粗回填）
+                for e in _ents:
+                    _t = str(e.get('text') or '').strip()
+                    if _t and not e.get('standard_names'):
+                        e['standard_names'] = {'zh': _t, 'en': _t}
+                        e['mapping_status'] = '内置'
+                        e['mapping_source'] = 'perf_local_echo'
+                _ents = []
             if _ents:
                 if code == 'ner_domain':
                     _msysp = (

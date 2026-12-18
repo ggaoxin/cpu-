@@ -901,6 +901,7 @@ class ToolIntegrationService:
                 "request_id": request_id,
                 "schema_version": "1.0",
                 "model_version": settings.MODEL_VERSION,
+                "edition": settings.EDITION,
                 "taxonomy_version": payload.get("taxonomy_version_id"),
                 "ontology_version": payload.get("ontology_version_id"),
                 "elapsed_ms": elapsed_ms,
@@ -1347,6 +1348,7 @@ class ToolIntegrationService:
                 "request_id": _id("req"),
                 "schema_version": "1.0",
                 "model_version": settings.MODEL_VERSION,
+                "edition": settings.EDITION,
                 "created_at": _now(),
                 "database_dialect": self.repository.db.dialect,
             },
@@ -2891,6 +2893,7 @@ class ToolIntegrationService:
             },
             "meta": {
                 "request_id": request_id, "schema_version": "1.0", "model_version": settings.MODEL_VERSION,
+                "edition": settings.EDITION,
                 "elapsed_ms": int((time.perf_counter() - started) * 1000), "created_at": _now(),
                 "database_dialect": self.repository.db.dialect,
             },

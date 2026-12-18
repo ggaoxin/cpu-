@@ -48,6 +48,11 @@ class Settings:
     API_PREFIX: str = "/api/v1"
     DEFAULT_WORKSPACE_ID: str = os.getenv("DEFAULT_WORKSPACE_ID", "default")
     MODEL_VERSION: str = os.getenv("MODEL_VERSION", "semantic-toolkit-2026.08")
+    # 运行版本（2026-12-16 性能测试定稿）：full=完整精度版（多次 GLM 复核链路，
+    # 正式生产行为，默认）；perf=性能测试版（单次 GLM 调用+本地组装，质量允许
+    # 下降、接口与输出结构保持兼容）。部署级开关：同一份代码两套 env（或重启
+    # 切换），响应 meta.edition 与 /health 同步暴露当前口径。
+    EDITION: str = (os.getenv("SEMANTIC_EDITION", "full") or "full").strip().lower() or "full"
 
     # ---- 数据库 ----
     # 生产环境使用 MySQL 8：mysql+pymysql://user:password@mysql:3306/semantic_toolkit
