@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 from collections import Counter, defaultdict
@@ -14,6 +15,8 @@ from difflib import SequenceMatcher
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from infrastructure.llm.prompt_isolation import mark_untrusted
+
+logger = logging.getLogger(__name__)
 
 import numpy as np
 from sklearn.cluster import AgglomerativeClustering
@@ -1616,7 +1619,12 @@ class StructuredReviewEngine:
         # 失败自动落回完整路径
         from config.settings import settings as _ed_settings
         if getattr(_ed_settings, "EDITION", "full") == "perf":
-            perf_result = self._perf_run(documents, topic)
+            try:
+                perf_result = self._perf_run(documents, topic)
+            except Exception as _perf_err:  # noqa: BLE001
+                # 性能版任何异常（调用/解析/组装）都落回完整路径，不冒泡
+                logger.warning("perf 综述路径异常，落回完整路径：%s", _perf_err)
+                perf_result = None
             if perf_result is not None:
                 return perf_result
         candidates = self.extract_candidates(documents, topic)

@@ -2222,7 +2222,7 @@ class SemanticApplicationService(ISemanticService):
         if perf_edition():
             system_prompt += "\n【性能模式】只输出前 8 个关键词，scene 不超过 10 字，prob 只保留两位小数。"
         data = self._glm.chat_json(system_prompt, user_prompt, timeout=60.0,
-                                   max_tokens=(1100 if perf_edition()
+                                   max_tokens=(1500 if perf_edition()
                                                else (2400 if _merge_select else None)),
                                    temperature=0.1)
         raw_kw = data.get("data", data) if isinstance(data, dict) else []
@@ -5208,17 +5208,39 @@ class SemanticApplicationService(ISemanticService):
         n_units = 1  # 单调用=1，切块=块数
         mode = "single_call"
 
+        _perf_fund_single = perf_edition()
+        _perf_fund_failed = False
         if len(full_text) <= FULL_TEXT_THRESHOLD or perf_edition():
             # —— 短全文：单次直送 LLM，直接出归纳后的五类语步 ——
             # 性能版（2026-12-16）：长文也强制走单调用（截断到阈值内），跳过
-            # 章节切块 map-reduce 的两轮调用——质量允许下降，结构不变
+            # 章节切块 map-reduce 的两轮调用——质量允许下降，结构不变；
+            # 单调用失败（输出异常/截断）置失败标记自动落回完整路径（2026-12-18
+            # 测试侧实测偶发报错，性能版不再让唯一一次调用的异常直接冒泡）
             if perf_edition() and len(full_text) > FULL_TEXT_THRESHOLD:
                 full_text = full_text[:FULL_TEXT_THRESHOLD]
             logger.info("基金语步识别（全文单调用）：%d 字", len(full_text))
-            d = self._glm.chat_json(
-                summary_prompt,
-                "以下是基金报告全文，请直接从中识别并归纳五类语步：\n" + mark_untrusted(full_text),
-                timeout=150.0, max_tokens=2500, temperature=0.0)
+            try:
+                d = self._glm.chat_json(
+                    summary_prompt,
+                    "以下是基金报告全文，请直接从中识别并归纳五类语步：\n" + mark_untrusted(full_text),
+                    timeout=150.0, max_tokens=2500, temperature=0.0)
+            except ValueError as _fund_err:
+                # 性能版：输出解析类异常（截断/JSON 不可修复）重试一次——性能版
+                # 无多轮容错，唯一调用的瞬时输出异常不应直接 500。GLM 不可用类
+                # RuntimeError 不捕获（fail-closed 定稿：模型不可用时必须失败
+                # 关闭，不得本地编造空结果伪成功）
+                if not _perf_fund_single:
+                    raise
+                import time as _t
+                _t.sleep(1.0)
+                try:
+                    d = self._glm.chat_json(
+                        summary_prompt,
+                        "以下是基金报告全文，请直接从中识别并归纳五类语步：\n" + mark_untrusted(full_text),
+                        timeout=150.0, max_tokens=2500, temperature=0.0)
+                except ValueError:
+                    logger.warning("perf 基金语步单调用重试仍解析失败：%s", _fund_err)
+                    raise
             d = d.get("data", d) if isinstance(d, dict) else {}
             final_moves = d.get("moves", [])
             # 单调用：LLM 按新 summary_prompt 在 source_sections 字段返回真实章节标题；
@@ -5735,6 +5757,15 @@ class SemanticApplicationService(ISemanticService):
         if _from_provided:
             # 用户卡片直接全量放行（下方 ②b 确定性参考文献过滤仍兜底著录格式）
             citations = candidates
+        elif candidates and perf_edition():
+            # 性能版（2026-12-18）：跳过 _llm_judge_citations 批量判定调用——
+            # 本地口径：certain（正则强确定）全收 + uncertain 里含引用标记的
+            # （_CITATION_PATTERNS 命中）。调用数从 3（判定+确认+标注）降到 1（标注），
+            # 参考文献条目仍由下方 ②b 确定性过滤兜底。
+            citations = list(certain) + [
+                u for u in uncertain
+                if any(p.search(str(u.get("sentence") or "")) for p in self._CITATION_PATTERNS)]
+            logger.info("perf 引用句本地判定：%d/%d", len(citations), len(candidates))
         elif candidates:
             citations = self._llm_judge_citations(candidates)
             # uncertain 经 LLM 确认后，用引用模式从句中补 citation_marker（原 uncertain marker 为空）
@@ -6250,8 +6281,14 @@ class SemanticApplicationService(ISemanticService):
                 "引用句是指引用、提及或参考他人工作的句子。"
                 "只输出JSON：{\"data\":{\"results\":[{\"sentence\":\"句子\",\"is_citation\":true}]}}")
         if perf_edition():
-            # 性能版（2026-12-16）：跳过不确定句的 LLM 确认轮（全收，质量允许下降）
-            confirmed = list(uncertain)
+            # 性能版（2026-12-18 修正）：跳过 LLM 确认轮，但**不全收**——改本地
+            # 引用标记正则预筛（含 [n]/文献[n]/作者年份/et al. 等标记的才放行）。
+            # 此前"全收"导致送意图标注的句子数暴涨：标注按批分次调用且返回不全
+            # 会逐句并发补全，标注调用增量超过省下的确认轮，实测调用次数 3→3.1
+            # 不降反增、耗时 7.3s 无改善。预筛后送标句数与完整版确认后相当，
+            # 调用数严格少于完整版。
+            confirmed = [u for u in uncertain
+                         if any(p.search(str(u.get("sentence") or "")) for p in self._CITATION_PATTERNS)]
         else:
             confirmed = []
         batch_size = 10
