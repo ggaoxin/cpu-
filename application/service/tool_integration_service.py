@@ -2427,6 +2427,18 @@ class ToolIntegrationService:
             return ""
         if t.lower().endswith((".pdf", ".docx", ".txt", ".md", ".xlsx")):
             import os as _os
+            # 路径遍历防护（2026-12-18 扫描高危 ISSUE-0007 修复）：t 来自上游
+            # 历史记录 payload，若为攻击者构造的任意路径（/etc/... ）此前会被
+            # 直接 open 读取。只允许项目内受控目录（runtime 上传/导出/output），
+            # 其余路径拒绝重抽（回落实体组装，不报错不读盘）。
+            from config.settings import settings as _st
+            _real = _os.path.realpath(t)
+            _allowed_roots = tuple(
+                _os.path.realpath(str(_st.PROJECT_ROOT / sub))
+                for sub in ("output", "runtime"))
+            if not _real.startswith(_allowed_roots):
+                logger.warning("上游路径重抽被拒绝（越界路径）：%s", t[:120])
+                return ""
             if not _os.path.exists(t):
                 return ""
             try:

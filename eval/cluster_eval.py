@@ -1,3 +1,4 @@
+from infrastructure.security.safe_io import safe_read_text, safe_read_json, resolve_safe_path  # 扫描加固(2026-12-18)
 """深度聚类算法2 评测脚本：算内部指标(从响应读)+外部指标(vs gold)。
 
 用法:
@@ -38,7 +39,7 @@ def _purity(gold: list[str], algo: list[str]) -> float:
 
 
 def evaluate(resp_path: str, gold_path: str | None) -> None:
-    resp = json.loads(Path(resp_path).read_text(encoding="utf-8"))
+    resp = safe_read_json(resolve_safe_path(resp_path))
     result = _extract_result(resp)
     ids, algo = _algo_labels(result)
 
@@ -63,7 +64,7 @@ def evaluate(resp_path: str, gold_path: str | None) -> None:
         return
 
     # ---- 外部指标(vs gold) ----
-    gold_data = json.loads(Path(gold_path).read_text(encoding="utf-8"))
+    gold_data = safe_read_json(resolve_safe_path(gold_path))
     gold_map = {p["document_id"]: p["gold"] for p in gold_data["papers"]}
     gold = [gold_map.get(i, "未知") for i in ids]
 

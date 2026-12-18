@@ -19,6 +19,7 @@ from training.conflict_review import review as conflict_review
 from training.profile import get_profile
 from training.rule_engine import reassemble_spans, repair_span_verbatim, verify_and_adjust
 from training.rule_lib import RuleLib
+from infrastructure.security.log_safe import log_safe  # 扫描加固(2026-12-18)
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +62,7 @@ def _call_llm(abstract: str, rule_lib: RuleLib, temperature: float, client=None)
             spans[m] = str(v).strip() if v else ""
         if any(spans.values()):
             break
-        logger.warning("GLM 返回全空语步（attempt %d/2），原始结构片段：%.300s", attempt + 1, data)
+        logger.warning("GLM 返回全空语步（attempt %d/2），原始结构片段：%s", attempt + 1, log_safe(data, 300))
     # LLM 自评的语步级置信度（含判空确信度），作为梯度置信度的基础分，替代固定 0.70
     llm_conf = data.get("move_confidence", {}) if isinstance(data, dict) else {}
     if not isinstance(llm_conf, dict):

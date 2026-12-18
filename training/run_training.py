@@ -112,7 +112,8 @@ def main():
 
     # 运行目录：续跑则复用指定 run_dir，否则新建
     if args.resume:
-        run_dir = Path(args.resume)
+        from infrastructure.security.safe_io import resolve_safe_path  # noqa:E402 扫描加固
+        run_dir = resolve_safe_path(args.resume)
         if not run_dir.exists():
             raise SystemExit(f"续跑目录不存在: {run_dir}")
         logger.info("续跑模式，运行目录: %s", run_dir)

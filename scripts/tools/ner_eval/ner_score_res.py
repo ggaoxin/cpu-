@@ -1,3 +1,4 @@
+from infrastructure.security.safe_io import safe_read_text, safe_read_json, resolve_safe_path  # 扫描加固(2026-12-18)
 # -*- coding: utf-8 -*-
 """科研/专业领域 NER 评分：召回 + 类型分类准确度 + 混淆矩阵。
 用法：python3 /tmp/ner_score_res.py <research|domain>
@@ -5,8 +6,8 @@
 import json, re, sys, unicodedata, collections
 
 TOOL = sys.argv[1] if len(sys.argv) > 1 else 'research'
-gold = json.load(open(f'/tmp/ner_eval/gold_{TOOL}.json'))
-tool = {r['file']: r for r in json.load(open(f'/tmp/ner_eval/fast_{TOOL}.json'))}
+gold = safe_read_json(f'/tmp/ner_eval/gold_{TOOL}.json')
+tool = {r['file']: r for r in safe_read_json(f'/tmp/ner_eval/fast_{TOOL}.json')}
 
 def norm(s):
     s = unicodedata.normalize('NFKC', str(s)).casefold()

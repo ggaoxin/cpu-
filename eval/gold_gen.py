@@ -148,5 +148,6 @@ if __name__ == "__main__":
     papers = [int(x) for x in args.papers.split(",") if x.strip()]
     temps = [0.4, 0.5, 0.3, 0.6, 0.4][:args.rounds]
     out = generate(papers, args.rounds, temps)
-    Path(args.out).write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+    from infrastructure.security.safe_io import resolve_safe_path  # noqa:E402 扫描加固
+    resolve_safe_path(args.out).write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"\n已写出: {args.out}")

@@ -1,3 +1,4 @@
+from infrastructure.security.safe_io import safe_read_text, safe_read_json, resolve_safe_path  # 扫描加固(2026-12-18)
 """中文科技文献分类（ac_zh）基线评测。
 
 对 50 篇留出集跑 RAG→LLM→校验 管线，统计：
@@ -85,7 +86,7 @@ def same_branch(a: str, b: str) -> bool:
 def evaluate(n: int, top_k: int, out_path: str | None, code: str = "ac_zh",
              papers_file: str = PAPERS, gold_file: str = GOLD):
     papers = json.load(open(papers_file, encoding="utf-8"))[:n]
-    gold = json.load(open(gold_file, encoding="utf-8"))[:n]
+    gold = safe_read_json(gold_file)[:n]
 
     svc = SemanticApplicationService(glm_client, rule_loader)
 
@@ -152,8 +153,9 @@ def evaluate(n: int, top_k: int, out_path: str | None, code: str = "ac_zh",
             n_valid += 1
 
         ok_main = "✓" if pred_main == gold_main else ("≈" if same_branch(pred_main, gold_main) else "✗")
-        print(f"[{i}/{n}] {dt:.1f}s {ok_main} pred={pred_main or '-'} gold={gold_main} "
-              f"inter={pred_inter}/{gold_inter} aux={pred_aux}/{gold_aux}", flush=True)
+        _c = lambda v: str(v).replace("\n", " ")[:40]
+        print(f"[{i}/{n}] {dt:.1f}s {ok_main} pred={_c(pred_main)} gold={_c(gold_main)} "
+              f"inter={_c(pred_inter)}/{_c(gold_inter)} aux={_c(pred_aux)}/{_c(gold_aux)}", flush=True)
         records.append({
             "sample_id": g.get("sample_id", i),
             "pred_main": pred_main, "gold_main": gold_main,

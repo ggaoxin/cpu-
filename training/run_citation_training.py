@@ -1,3 +1,4 @@
+from infrastructure.security.safe_io import safe_read_text, safe_read_json, resolve_safe_path  # 扫描加固(2026-12-18)
 """引用句识别训练入口（复用语步识别的训练框架）。
 
 用法：
@@ -26,6 +27,7 @@ from typing import Dict, List, Optional
 from config.settings import settings
 from training.citation_profile import set_citation_profile_by_code, get_citation_profile, rule_path
 from training.rule_lib import RuleLib, Rule
+from infrastructure.security.log_safe import log_safe, log_path  # 扫描加固(2026-12-18)
 
 logger = logging.getLogger(__name__)
 
@@ -44,13 +46,13 @@ def load_gold(code: str, gold_file: str) -> List[CitationSample]:
     """加载gold数据。"""
     p = set_citation_profile_by_code(code)
     label_field = p.label_field
-    data = json.loads(Path(gold_file).read_text(encoding="utf-8"))
+    data = safe_read_json(resolve_safe_path(gold_file))
     samples = []
     for i, item in enumerate(data):
         label = item.get(label_field, "")
         if label and label in p.labels:
             samples.append(CitationSample(id=i, sentence=item["sentence"], label=label))
-    logger.info("加载 %s gold: %d 条", code, len(samples))
+    logger.info("加载 %s gold: %d 条", log_safe(code, 64), len(samples))
     return samples
 
 

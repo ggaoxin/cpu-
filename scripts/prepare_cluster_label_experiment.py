@@ -76,7 +76,11 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
 
-    sys.path.insert(0, str(args.project))
+    # 扫描加固（2026-12-18）：仅接受存在的本地目录注入 sys.path（防任意注入）
+    _proj = Path(str(args.project)).resolve()
+    if not _proj.is_dir():
+        raise SystemExit(f"--project 不是有效目录: {_proj}")
+    sys.path.insert(0, str(_proj))
     from application.dto.common_dto import SemanticRequest
     from application.service.deep_clustering_service import execute_deep_clustering
 

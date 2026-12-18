@@ -1,3 +1,4 @@
+from infrastructure.security.safe_io import safe_read_text, safe_read_json, resolve_safe_path  # 扫描加固(2026-12-18)
 """LLM 直接聚类验证：提取每篇技术路线 → 汇总喂 LLM → LLM 输出聚类分组。
 
 绕过 bge+KMeans 的向量中间损失，用 LLM 的语义理解直接聚类。
@@ -78,7 +79,7 @@ def _purity(gold, algo):
 
 def run(rounds, gold_path):
     glm = GLMClient()
-    gold_data = json.loads(Path(gold_path).read_text(encoding="utf-8"))
+    gold_data = safe_read_json(resolve_safe_path(gold_path))
     gold_map = {p["document_id"]: p["gold"] for p in gold_data["papers"]}
 
     # 1. 取全文 + 抽技术路线（每篇1次，temp=0）

@@ -15,6 +15,7 @@ from openai import OpenAI
 
 from config.settings import settings
 from infrastructure.llm.prompt_isolation import ANTI_INJECTION_DIRECTIVE
+from infrastructure.security.log_safe import log_safe, log_path  # 扫描加固(2026-12-18)
 
 logger = logging.getLogger(__name__)
 
@@ -201,7 +202,7 @@ class GLMClient:
                     return self._repair_json(self._strip_code_fence(raw2))
                 except json.JSONDecodeError:
                     pass
-        logger.error("GLM 返回非合法 JSON：%s", raw[:500])
+        logger.error("GLM 返回非合法 JSON：%s", log_safe(raw, 500))
         raise ValueError("大模型返回无法解析为 JSON（已尝试修复与重试）")
 
     @staticmethod

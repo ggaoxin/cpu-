@@ -1,3 +1,4 @@
+from infrastructure.security.safe_io import safe_read_text, safe_read_json, resolve_safe_path  # 扫描加固(2026-12-18)
 # -*- coding: utf-8 -*-
 """快车道 v2：进程内直调引擎（与文件模式同口径：10k 截断 + 全文词表补抽 + 变体合并）。
 用法：python3 /tmp/ner_fast_run2.py <research|domain>   → /tmp/ner_eval/fast_<tool>.json
@@ -15,13 +16,13 @@ from application.dto.common_dto import SemanticRequest
 TOOL = sys.argv[1] if len(sys.argv) > 1 else 'research'
 CODE = {'research': 'ner_research', 'domain': 'ner_domain'}[TOOL]
 CACHE = json.load(open('/tmp/ner_eval/parse_cache.json'))
-gold = json.load(open(f'/tmp/ner_eval/gold_{TOOL}.json'))
+gold = safe_read_json(f'/tmp/ner_eval/gold_{TOOL}.json')
 OUT = f'/tmp/ner_eval/fast_{TOOL}.json'
 targets = list(CACHE) if TOOL == 'research' else [f for f in CACHE if f in gold]
 done = {}
 if os.path.exists(OUT):
     try:
-        done = {r['file']: r for r in json.load(open(OUT))}
+        done = {r['file']: r for r in safe_read_json(OUT)}
     except Exception:
         done = {}
 lock = threading.Lock()

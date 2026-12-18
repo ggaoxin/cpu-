@@ -130,7 +130,7 @@ def main() -> None:
     import torch
     from sentence_transformers import SentenceTransformer
     device = os.environ.get("BGE_DEVICE") or ("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"[0] 测试集编码 {len(test_rows)} 条（{device}）…", flush=True)
+    print(f"[0] 测试集编码 {len(test_rows)} 条…", flush=True)
     model_enc = SentenceTransformer(str(PROJECT_ROOT / "models" / "bge-m3"), device=device)
     test_vecs = model_enc.encode([r["text"][:2000] for r in test_rows], batch_size=256,
                                  show_progress_bar=False, normalize_embeddings=True,

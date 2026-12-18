@@ -171,7 +171,8 @@ def main():
                   f"嵌入auto ARI {np.mean([r['embed_auto']['ari'] for r in results]):.3f} | "
                   f"嵌入oracle ARI {np.mean([r['embed_oracle']['ari'] for r in results]):.3f}", flush=True)
 
-    Path(args.out).write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
+    from infrastructure.security.safe_io import resolve_safe_path  # noqa:E402 扫描加固
+    resolve_safe_path(args.out).write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
     ok = [r for r in results if r.get("llm")]
     print("\n========== 汇总 ==========")
     print(f"批次: {len(results)} | LLM 分组成功: {len(ok)} ({len(ok)/len(results):.0%})")

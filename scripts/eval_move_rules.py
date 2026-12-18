@@ -1,3 +1,4 @@
+from infrastructure.security.safe_io import safe_read_text, safe_read_json, resolve_safe_path  # 扫描加固(2026-12-18)
 #!/usr/bin/env python3
 """语步识别规则库回归评估：改规则前后跑分对比，防止"改对这个弄错别的"。
 
@@ -98,10 +99,10 @@ def main():
     print(f"\n总体句级准确率: {correct}/{total} = {correct / max(total, 1):.1%}")
 
     if args.save:
-        Path(args.save).write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
+        resolve_safe_path(args.save).write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"基线已存: {args.save}")
     if args.compare:
-        baseline = json.loads(Path(args.compare).read_text(encoding="utf-8"))
+        baseline = safe_read_json(resolve_safe_path(args.compare))
         base_map = {b["name"]: b for b in baseline}
         print("\n===== 与基线差异（改规则的预期修复应在这里体现）=====")
         for cur in results:

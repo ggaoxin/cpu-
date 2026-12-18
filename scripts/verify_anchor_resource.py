@@ -113,7 +113,8 @@ def main() -> int:
     parser.add_argument("--sample", type=int, default=120, help="LOO 抽样上限（控制时长，0=全量）")
     args = parser.parse_args()
 
-    path = Path(args.gold)
+    from infrastructure.security.safe_io import resolve_safe_path  # noqa:E402 扫描加固
+    path = resolve_safe_path(args.gold)
     if not path.is_file():
         print(f"❌ 文件不存在：{path}")
         return 1

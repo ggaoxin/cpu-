@@ -1,3 +1,4 @@
+from infrastructure.security.safe_io import safe_read_text, safe_read_json, resolve_safe_path  # 扫描加固(2026-12-18)
 """en-keyword 术语库归一化构建管道（离线一次性脚本）。
 
 用大模型判定术语是否属同一内容/概念，把同义术语（缩写↔全称↔单复数↔同一实体
@@ -359,7 +360,7 @@ def main():
 
     from infrastructure.llm.glm_client import glm_client
 
-    papers = json.loads(Path(args.input).read_text(encoding="utf-8"))
+    papers = safe_read_json(resolve_safe_path(args.input))
     print(f"载入 {len(papers)} 篇文献", flush=True)
 
     # 1. 候选池
@@ -382,7 +383,8 @@ def main():
           f" variant={sum(1 for c in clusters if c['type']=='variant')}）", flush=True)
 
     # 5. 输出
-    out = Path(args.output)
+    from infrastructure.security.safe_io import resolve_safe_path  # noqa:E402 扫描加固
+    out = resolve_safe_path(args.output)
     write_domain_terms(out, clusters)
     print(f"写入 {out}（domain_terms={len(clusters)} 簇）", flush=True)
     # 打印 top10 供抽检

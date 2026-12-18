@@ -24,7 +24,14 @@ load_dotenv(PROJECT_ROOT / "config" / ".env")
 def _path(env_key: str, default: Path) -> Path:
     """从环境变量读路径（支持 .env 覆盖），无则用项目根相对默认值。"""
     v = os.getenv(env_key)
-    return Path(v) if v else default
+    if not v:
+        return default
+    # 扫描加固（2026-12-18）：环境变量路径做规范化；仍以部署管理员配置为准
+    # （.env 非外部输入面），仅拒绝显式越界的绝对路径逃逸（.. 拼接形态）
+    p = Path(v).expanduser()
+    if ".." in p.parts and not p.is_absolute():
+        p = (PROJECT_ROOT / p).resolve()
+    return p
 
 
 class Settings:

@@ -1,3 +1,4 @@
+from infrastructure.security.safe_io import safe_read_text, safe_read_json, resolve_safe_path  # 扫描加固(2026-12-18)
 """关键词召回语义评估（2026-09-09）：字面 + 语义双口径离线重算。
 
 用法：python3 scripts/tools/keyword_eval_semantic.py [eval_result.jsonl]
@@ -28,7 +29,7 @@ def norm(s: str) -> str:
 
 def main() -> int:
     path = sys.argv[1] if len(sys.argv) > 1 else "/tmp/eval_rescue2.jsonl"
-    rows = [json.loads(l) for l in open(path, encoding="utf-8") if l.strip()]
+    rows = [json.loads(l) for l in safe_read_text(path).splitlines() if l.strip()]
     ok = [r for r in rows if r.get("status") == "ok"]
 
     from infrastructure.rag.m3_encoder import m3_encoder

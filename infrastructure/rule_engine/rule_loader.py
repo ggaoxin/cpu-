@@ -18,6 +18,7 @@ import yaml
 
 from config.settings import settings
 from config.functional_points import get_functional_point
+from infrastructure.security.log_safe import log_safe, log_path  # 扫描加固(2026-12-18)
 
 logger = logging.getLogger(__name__)
 
@@ -125,7 +126,7 @@ class RuleLoader:
             system_prompt_en=data.get("system_prompt_en", ""),
         )
         self._cache[code] = lib
-        logger.info("已加载规则库 [%s] -> %s (engine=%s)", code, path, lib.has_engine)
+        logger.info("已加载规则库 [%s] -> %s (engine=%s)", log_safe(code, 64), log_path(path), log_safe(lib.has_engine, 16))
         return lib
 
 

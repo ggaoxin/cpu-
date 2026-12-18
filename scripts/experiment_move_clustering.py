@@ -189,7 +189,8 @@ def main():
                   f"v2应用ARI={np.mean([r['v2_app_auto']['ari'] for r in done]):.3f} "
                   f"混合基线ARI={np.mean([r['mixed_auto']['ari'] for r in done]):.3f}", flush=True)
 
-    Path(args.out).write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
+    from infrastructure.security.safe_io import resolve_safe_path  # noqa:E402 扫描加固
+    resolve_safe_path(args.out).write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
     print("\n========== 汇总 ==========")
     print(f"批次: {len(results)}")
     if results:

@@ -15,6 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from config.settings import settings
 from infrastructure.database.connection import database
 from presentation.api.v1.router import router as v1_router
+from infrastructure.security.log_safe import log_safe, log_path  # 扫描加固(2026-12-18)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -181,7 +182,7 @@ def create_app() -> FastAPI:
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(request, exc: Exception):  # noqa: BLE001
         logging.getLogger(__name__).exception(
-            "未处理异常 %s %s", request.method, request.url.path)
+            "未处理异常 %s %s", log_safe(request.method, 16), log_safe(request.url.path, 300))
         return JSONResponse(
             status_code=500,
             content={"code": 50001, "message": "服务器内部错误，请稍后重试"},

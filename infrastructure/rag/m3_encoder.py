@@ -9,6 +9,7 @@ import os
 import threading
 
 import numpy as np
+from infrastructure.security.log_safe import log_safe, log_path  # 扫描加固(2026-12-18)
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +50,7 @@ class M3Encoder:
                 return
             from sentence_transformers import SentenceTransformer  # noqa: PLC0415
             device = os.environ.get("BGE_DEVICE", "cuda" if _gpu_available() else "cpu")
-            logger.info("加载 bge-m3 编码器：%s device=%s", _BGE_M3_PATH, device)
+            logger.info("加载 bge-m3 编码器：%s device=%s", log_path(_BGE_M3_PATH), log_safe(device, 20))
             self._model = SentenceTransformer(_BGE_M3_PATH, device=device)
             self._loaded = True
 

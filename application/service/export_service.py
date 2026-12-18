@@ -52,6 +52,22 @@ def _csv_safe(value: Any) -> Any:
     return value
 
 
+# XML 安全字符过滤（2026-12-18 安全扫描高危 ISSUE-0001~0006 修复）：
+# ElementTree 序列化默认转义 < &，但不处理两类注入面——① "]]>" 序列可闭合
+# CDATA 上下文（部分解析器场景）；② XML 1.0 非法控制字符（0x00-0x08 等）会让
+# 导出文件在任何严格解析器下解析失败（拒绝服务/数据投毒）。数据库字段
+# （tool_id/record_id/结果内容）可能携带这类内容，统一在出口过滤。
+_XML_INVALID_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f"
+    r"\ud800-\udfff￾￿ff]")
+
+
+def _xml_safe(value: Any) -> str:
+    """XML 属性值/文本的安全化：滤非法控制字符与孤立代理对，掐断 ]]> 注入。"""
+    text = _XML_INVALID_RE.sub("", str(value))
+    return text.replace("]]>", "]]&gt;")
+
+
 class ExportService:
     def __init__(
         self,
@@ -135,7 +151,9 @@ class ExportService:
         elif export_format == "csv":
             self._write_csv(path, record["result"])
         elif export_format == "xml":
-            root = ET.Element("semanticResult", {"toolId": record["tool_id"], "recordId": record["id"]})
+            # 属性值/文本统一过 _xml_safe（2026-12-18 扫描修复：DB 数据注入面）
+            root = ET.Element("semanticResult", {"toolId": _xml_safe(record["tool_id"]),
+                                                 "recordId": _xml_safe(record["id"])})
             self._xml_value(root, "result", record["result"])
             ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
         elif export_format == "rdf":
@@ -185,7 +203,7 @@ class ExportService:
             for child in value:
                 cls._xml_value(element, "item", child)
         elif value is not None:
-            element.text = str(value)
+            element.text = _xml_safe(value)  # 控制字符/]]> 过滤（扫描修复）
 
     @staticmethod
     def _escape_rdf(value: Any) -> str:

@@ -29,7 +29,9 @@ from pathlib import Path
 from threading import Lock
 from typing import Any, Dict, List, Optional
 
+from infrastructure.security.safe_io import resolve_safe_path  # 扫描加固(2026-12-18)
 import numpy as np
+from infrastructure.security.log_safe import log_safe, log_path  # 扫描加固(2026-12-18)
 
 logger = logging.getLogger(__name__)
 
@@ -122,11 +124,11 @@ class CLCRetriever:
 
     def _load(self) -> None:
         # 1. 元数据
-        with open(self._meta_file, encoding="utf-8") as f:
+        with open(resolve_safe_path(self._meta_file), encoding="utf-8") as f:
             self._meta = json.load(f)
         self._code_index = {e["clc_code"]: e for e in self._meta}
         self._code_set = set(self._code_index.keys())
-        logger.info("CLC 元数据加载：%d 条（来源 %s）", len(self._meta), self._meta_file)
+        logger.info("CLC 元数据加载：%d 条（来源 %s）", len(self._meta), log_path(self._meta_file))
 
         # 2. 选择向量源 + 对应编码器（优先 large fullpath 变体）
         #    fullpath 编码了层级路径（如 "T 工业技术 > TM 电工技术 > TM7 输配电工程"），

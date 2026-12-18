@@ -7,7 +7,7 @@ import sqlite3
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, Optional, Sequence
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence
 from urllib.parse import parse_qs, unquote, urlparse
 
 from config.settings import settings
@@ -104,12 +104,39 @@ class Database:
                 connection.executescript(schema)
             else:
                 cursor = connection.cursor()
-                for statement in [part.strip() for part in schema.split(";") if part.strip()]:
+                for statement in self._split_sql_statements(schema):
                     cursor.execute(statement)
             connection.commit()
         finally:
             connection.close()
         self._seed_bundled_semantic_resources()
+
+    @staticmethod
+    def _split_sql_statements(schema: str) -> List[str]:
+        """按语句边界切分 DDL（2026-12-18 扫描加固，ISSUE-0059）。
+
+        内容来自随库分发的 schema 文件（非用户输入，注入面为零），但裸
+        split(";") 会在字符串字面量含分号时切坏语句（如 COMMENT 'a;b'）。
+        按引号/反引号感知扫描切分，字符串内的分号不作为边界。
+        """
+        statements, buf, quote = [], [], None
+        for ch in schema:
+            buf.append(ch)
+            if quote:
+                if ch == quote:
+                    # '' 转义的引号（SQL 标准）不闭合
+                    if len(buf) >= 2 and buf[-2] == quote and quote == "'":
+                        continue
+                    quote = None
+            elif ch in ("'", '"', "`"):
+                quote = ch
+            elif ch == ";":
+                statements.append("".join(buf[:-1]).strip())
+                buf = []
+        tail = "".join(buf).strip()
+        if tail:
+            statements.append(tail)
+        return [s for s in statements if s]
 
     def _seed_bundled_semantic_resources(self) -> None:
         from config.default_semantic_resources import BUNDLED_SEMANTIC_RESOURCES

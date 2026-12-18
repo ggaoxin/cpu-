@@ -117,7 +117,7 @@ def main() -> int:
     from sentence_transformers import SentenceTransformer
     device = os.environ.get("BGE_DEVICE") or ("cuda" if torch.cuda.is_available() else "cpu")
     model = SentenceTransformer(str(PROJECT_ROOT / "models" / "bge-m3"), device=device)
-    print(f"[0] 测试集 {len(test_rows)} 条编码（{device}）…")
+    print(f"[0] 测试集 {len(test_rows)} 条编码…")
     test_vecs = model.encode([r["text"][:2000] for r in test_rows], batch_size=256,
                              show_progress_bar=False, normalize_embeddings=True,
                              convert_to_numpy=True).astype(np.float32)

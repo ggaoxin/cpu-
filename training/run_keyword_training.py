@@ -1,3 +1,4 @@
+from infrastructure.security.safe_io import safe_read_text, safe_read_json, resolve_safe_path  # 扫描加固(2026-12-18)
 """kw_zh/kw_en 关键词识别训练 + 5 折交叉验证（中英双语）。
 
 训练（仅用训练集，防过拟合）：网格校准特征权重 + 选 few-shot + 写模型文件（与管线解耦）。
@@ -204,7 +205,7 @@ def main():
 
     from infrastructure.llm.glm_client import glm_client
     papers_file = args.papers or cfg["papers"]
-    papers = json.load(open(papers_file, encoding="utf-8"))
+    papers = safe_read_json(papers_file)
     n = len(papers); folds = args.folds; fold_size = n // folds
     mine, score = get_mine(LANG)
 

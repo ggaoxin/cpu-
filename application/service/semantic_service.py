@@ -27,6 +27,7 @@ from infrastructure.llm.prompt_isolation import mark_untrusted
 from infrastructure.llm.glm_client import GLMClient
 from infrastructure.rule_engine.rule_loader import RuleLoader
 from domain.value_object.text_input import MultiTextInput, TextInput
+from infrastructure.security.log_safe import log_safe, log_path  # 扫描加固(2026-12-18)
 
 logger = logging.getLogger(__name__)
 
@@ -620,7 +621,7 @@ class SemanticApplicationService(ISemanticService):
             return result
 
         except Exception as exc:  # noqa: BLE001
-            logger.exception("功能点 [%s] 执行失败", code)
+            logger.exception("功能点 [%s] 执行失败", log_safe(code, 64))
             result.success = False
             result.error = str(exc)
             return result
@@ -8316,7 +8317,7 @@ class SemanticApplicationService(ISemanticService):
             _n_before = len(out)
             out = self._dedupe_ner_entities(out)
             if len(out) < _n_before:
-                logger.info("ner 去重: %d → %d 实体 (code=%s)", _n_before, len(out), code)
+                logger.info("ner 去重: %d → %d 实体 (code=%s)", _n_before, len(out), log_safe(code, 64))
 
         # 填充语境片段：用实体 start/end 在送入 LLM 的文本中截取所在句子，供前端
         # "语境片段"/"关联上下文"列展示（GLM output_schema 未含 context 字段）

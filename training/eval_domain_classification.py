@@ -109,7 +109,8 @@ def main():
 
         ok = "✓" if pred_dom == gold_dom else "✗"
         okc = "=" if discipline(pred_clc) == discipline(gold_clc) else "!"
-        print(f"[{i}/{args.n}] {dt:.0f}s {ok}{okc} dom={pred_dom}/{gold_dom} clc={pred_clc}/{gold_clc}", flush=True)
+        _c = lambda v: str(v).replace("\n", " ")[:40]
+        print(f"[{i}/{args.n}] {dt:.0f}s {ok}{okc} dom={_c(pred_dom)}/{_c(gold_dom)} clc={_c(pred_clc)}/{_c(gold_clc)}", flush=True)
         records.append({"id": g.get("sample_id", i), "pred_dom": pred_dom, "gold_dom": gold_dom,
                         "pred_clc": pred_clc, "gold_clc": gold_clc,
                         "dom_correct": pred_dom == gold_dom,
