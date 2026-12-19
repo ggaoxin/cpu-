@@ -1,0 +1,17 @@
+# Business-code update using the existing successful backend image.
+# Use only while dependency files, system packages and startup settings are unchanged.
+# Build context: repository root. Build output MUST use a tag other than v1.0.0.
+# The dependency versions and default startup command are inherited from the base.
+FROM 192.168.152.88:32001/zp-dma/semantic-tools-backend:v1.0.0
+
+WORKDIR /app
+
+COPY requirements.txt requirements-ml.txt ./
+COPY application /app/application
+COPY config /app/config
+COPY domain /app/domain
+COPY infrastructure /app/infrastructure
+COPY presentation /app/presentation
+COPY rules /app/rules
+COPY scripts /app/scripts
+COPY training /app/training
