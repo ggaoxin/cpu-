@@ -73,14 +73,16 @@ function previewVisualization(mode: InputMode) {
 </script>
 
 <template>
-  <div class="platform-frame-v640" :class="{ 'sidebar-open': sidebarOpen, 'sidebar-collapsed': !sidebarOpen }">
-    <div v-if="sidebarOpen" class="mobile-sidebar-backdrop" @click="sidebarOpen = false"></div>
-    <button v-else class="mobile-nav-fab" type="button" aria-label="打开导航" @click="sidebarOpen = true">☰ 导航</button>
+  <div class="platform-frame-v640" :class="[{ 'sidebar-open': sidebarOpen, 'sidebar-collapsed': !sidebarOpen, 'portal-embedded': embedded }]">
+    <template v-if="!embedded">
+      <div v-if="sidebarOpen" class="mobile-sidebar-backdrop" @click="sidebarOpen = false"></div>
+      <button v-else class="mobile-nav-fab" type="button" aria-label="打开导航" @click="sidebarOpen = true">☰ 导航</button>
+    </template>
     <div class="app">
-      <ToolSidebar :groups="groups" :active-id="activeId" @select="selectTool" />
+      <ToolSidebar v-if="!embedded" :groups="groups" :active-id="activeId" @select="selectTool" />
       <main ref="content" class="content-wrap">
         <div class="page-shell">
-          <div class="document-page-header">
+          <div v-if="!embedded" class="document-page-header">
             <div class="breadcrumb"><span>算法中心</span><span class="slash">/</span><span>语义计算工具库</span><span class="slash">/</span><strong>{{ tool.title }}</strong></div>
             <!-- 算法目录入口已移除（2026-10-13 集成定稿）：集成方系统统一设计导航，页面不再自带
                  （2026-10-20 上游 998eb62 曾恢复入口，按用户决定再次移除；
@@ -99,7 +101,7 @@ function previewVisualization(mode: InputMode) {
             <DocumentationPanel :key="`${activeId}-docs`" :tool="tool" />
             <OnlineTester :key="`${activeId}-test`" :tool-id="activeId" :tool="tool" @visualize="visualize" @preview="previewVisualization" />
           </section>
-          <div class="footer-note">语义计算工具库</div>
+          <div v-if="!embedded" class="footer-note">语义计算工具库</div>
         </div>
       </main>
     </div>

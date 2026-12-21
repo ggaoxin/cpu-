@@ -12,23 +12,20 @@ document.body.classList.add('figma-ui-v717')
 const app = createApp(App)
 app.mount('#app')
 
-// ── 门户 iframe 内嵌就绪通知（2026-12-18 门户对接改造）──────────────────────
-// 门户通过 iframe 嵌入本系统，等待子页面加载完成后向父窗口 postMessage
-// PAGE_READY 才关闭自己的加载动画——此前前端从未发送该消息，门户侧表现为
-// 一直加载中。规范由门户方口头约定（统一用户中心接口文档 v2.5.2 不含此协议），
-// 因此按通用口径实现，兼容多种消息形态：
-//   ① 字符串 'PAGE_READY'
-//   ② { type: 'PAGE_READY' } / { event: 'PAGE_READY' } 对象
-// 顶层窗口（未被嵌入）时不发送；targetOrigin 用 '*'（就绪通知不含敏感数据，
-// 且门户精确 origin 未知，避免不匹配导致收不到）。
+// ── 门户 iframe 集成（2026-12-21 按《国科信项目统一门户iframe集成技术方案
+// V1.2》正式对接，替换 12-18 的临时通用格式）────────────────────────────
+// 规范消息格式（文档 11.2/16 章）：{ protocol:'iframe-bridge', version:'1.0',
+// id, action:'page.ready', data }。此前发的是裸字符串/自定义字段对象，门户
+// 按 protocol 标识过滤无关 message → 收不到 → 超时弹"暂时无法完成操作"。
+// 附带：路由变化上报（门户 ?subPath= 刷新恢复）、登录 Cookie 读取预留。
+import { ready as portalReady, isInIframe } from './messenger'
 function notifyPortalPageReady() {
+  if (!isInIframe) return
   try {
-    if (window.parent === window) return  // 非 iframe 环境，无需通知
-    window.parent.postMessage('PAGE_READY', '*')
-    window.parent.postMessage({ type: 'PAGE_READY', event: 'PAGE_READY' }, '*')
-    console.info('[门户对接] 已向父窗口发送 PAGE_READY')
+    portalReady('semantic-toolkit', document.title)
+    console.info('[iframe-bridge] 已发送 page.ready（protocol=iframe-bridge）')
   } catch (e) {
-    console.warn('[门户对接] PAGE_READY 发送失败', e)
+    console.warn('[iframe-bridge] page.ready 发送失败', e)
   }
 }
 if (document.readyState === 'complete') {

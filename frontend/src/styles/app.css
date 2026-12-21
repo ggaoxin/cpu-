@@ -3121,3 +3121,8 @@ body.v663-fund-move-active .fund-move-label-badge-v663 {
   max-width: 100%;            /* 钳制在领域标签单元格内 */
   line-height: 1.5;
 }
+
+/* 门户 iframe 嵌入模式（2026-12-21 文档 12.2/12.6）：隐藏子系统侧栏/面包屑/
+   页脚后内容区占满；html/body/#app 全高适配门户内容区尺寸 */
+.portal-embedded .content-wrap { width: 100% !important; }
+html, body, #app { width: 100%; min-height: 100%; }
