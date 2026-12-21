@@ -19,17 +19,29 @@ app.mount('#app')
 // 按 protocol 标识过滤无关 message → 收不到 → 超时弹"暂时无法完成操作"。
 // 附带：路由变化上报（门户 ?subPath= 刷新恢复）、登录 Cookie 读取预留。
 import { ready as portalReady, isInIframe } from './messenger'
-function notifyPortalPageReady() {
+let portalReadySent = 0
+function notifyPortalPageReady(stage: string) {
   if (!isInIframe) return
+  portalReadySent += 1
   try {
+    // 多阶段上报（2026-12-21 联调：门户超时窗口内未必等到重量级 load）：
+    // DOM 就绪即首报（最快路径），应用挂载补报，整页 load 终报——门户侧
+    // 任何时机注册的监听、任何长度的超时窗口都能命中其中一次
     portalReady('semantic-toolkit', document.title)
-    console.info('[iframe-bridge] 已发送 page.ready（protocol=iframe-bridge）')
+    console.info(`[iframe-bridge] page.ready 已上报（第${portalReadySent}次·${stage}）`)
   } catch (e) {
     console.warn('[iframe-bridge] page.ready 发送失败', e)
   }
 }
-if (document.readyState === 'complete') {
-  notifyPortalPageReady()
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', () => notifyPortalPageReady('dom-ready'))
 } else {
-  window.addEventListener('load', notifyPortalPageReady)
+  notifyPortalPageReady('dom-ready')
+}
+// 应用挂载完成后补报（Vue 挂载可能早于/晚于 load，两者独立兜底）
+notifyPortalPageReady('app-mounted')
+if (document.readyState === 'complete') {
+  notifyPortalPageReady('window-load')
+} else {
+  window.addEventListener('load', () => notifyPortalPageReady('window-load'))
 }
