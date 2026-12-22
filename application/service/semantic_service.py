@@ -15,8 +15,10 @@ import json
 import logging
 import os
 import threading
+import hashlib
 import random
 import re
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from application.dto.common_dto import SemanticRequest
@@ -279,6 +281,8 @@ def sanitize_dependency_arcs(arcs) -> list:
 
 # 训练集向量进程级缓存（键=资源路径+条数+首句，资源变更自动失效）
 _CITATION_TRAINING_VEC_CACHE: dict = {}
+_CITATION_TRAINING_VEC_LOCK = threading.Lock()
+_CITATION_TRAINING_VEC_DISK_DIR = Path(__file__).resolve().parents[2] / "runtime" / "cache" / "citation_training_vec"
 _load_citation_training_pairs_last_path = ""
 
 class SemanticApplicationService(ISemanticService):
@@ -5872,11 +5876,34 @@ class SemanticApplicationService(ISemanticService):
                 # 按(路径,条数,首句)做进程级缓存——资源文件变化时键变即失效）
                 _cache_key = (str(_load_citation_training_pairs_last_path), len(training_pairs),
                               str(training_pairs[0].get("text") or ""))
-                _sv = _CITATION_TRAINING_VEC_CACHE.get(_cache_key)
-                if _sv is None:
-                    _sv = _np3.asarray(_m3c.encode([p["text"] for p in training_pairs]), dtype="float32")
-                    _sv = _sv / (_np3.linalg.norm(_sv, axis=1, keepdims=True) + 1e-9)
-                    _CITATION_TRAINING_VEC_CACHE[_cache_key] = _sv
+                # 并发去重锁（2026-12-22 预演挂死修复）：冷启动时 N 个任务同时首次
+                # 全量编码 1060 句（进程缓存在编码后才写入，全 miss）→ N 路 torch
+                # CPU 推理互相踩踏（实测 6 并发把 68s 编码拖成数十分钟，占满异步
+                # worker 池导致后续场景 429）。double-checked 锁：同键并发只编码
+                # 一次，其余等锁后直接命中缓存；并落盘 npy，重启免编码冷启动惩罚。
+                _computed = False
+                with _CITATION_TRAINING_VEC_LOCK:
+                    _sv = _CITATION_TRAINING_VEC_CACHE.get(_cache_key)
+                    if _sv is None:
+                        _disk_path = _CITATION_TRAINING_VEC_DISK_DIR / (
+                            hashlib.md5(repr(_cache_key).encode("utf-8")).hexdigest() + ".npy")
+                        if _disk_path.exists():
+                            try:
+                                _sv = _np3.load(_disk_path)
+                            except Exception:  # noqa: BLE001 - 损坏缓存重算
+                                _sv = None
+                        if _sv is None:
+                            _sv = _np3.asarray(_m3c.encode([p["text"] for p in training_pairs]), dtype="float32")
+                            _sv = _sv / (_np3.linalg.norm(_sv, axis=1, keepdims=True) + 1e-9)
+                            _computed = True
+                            try:
+                                _CITATION_TRAINING_VEC_DISK_DIR.mkdir(parents=True, exist_ok=True)
+                                _np3.save(_disk_path, _sv)
+                            except Exception:  # noqa: BLE001 - 落盘失败不影响功能
+                                pass
+                        _CITATION_TRAINING_VEC_CACHE[_cache_key] = _sv
+                if _computed:
+                    logger.info("训练集向量本次编码完成：%d 句（已落盘，重启免编码）", len(training_pairs))
                 _rows = [str(c.get("sub_span") or c.get("sentence") or "") for c in labeled]
                 _qv = _np3.asarray(_m3c.encode(_rows), dtype="float32")
                 _qv = _qv / (_np3.linalg.norm(_qv, axis=1, keepdims=True) + 1e-9)

@@ -9,6 +9,11 @@ import logging
 import os
 from contextlib import asynccontextmanager
 
+# 诊断（2026-12-22 预演挂起取证）：kill -USR1 <pid> 把全线程栈打到 stderr
+import faulthandler
+import signal as _diag_signal
+faulthandler.register(_diag_signal.SIGUSR1, all_threads=True)
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
