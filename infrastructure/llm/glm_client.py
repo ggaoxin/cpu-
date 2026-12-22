@@ -176,6 +176,22 @@ class GLMClient:
             return json.loads(raw)
         except json.JSONDecodeError:
             pass
+        # 1.5 非法 JSON 的两类已知字形缺陷修复（2026-12-18 深夜验收测试定位：
+        #     GLM 输出中文内容时偶发破坏 JSON 字符串的字面引号结构——
+        #     a) 字符串内部未转义英文引号（引用原文短语），字符串提前截断；
+        #        单接口 09 与聚合并发 zh-abstract-move 全部失败样本的根因；
+        #     b) 值缺失左引号（"key":：中文…… 形，模型把全角冒号紧跟
+        #        半角冒号输出）。两类都非截断，增大 max_tokens 重试拿到
+        #        同款句式仍失败，故在解析侧修复。）
+        for desc, fixed in self._json_glyph_repairs(raw):
+            if fixed == raw:
+                continue
+            try:
+                parsed = json.loads(fixed)
+                logger.warning("GLM JSON %s，修复后解析成功", desc)
+                return parsed
+            except json.JSONDecodeError:
+                continue
         # 2. 修复截断的 JSON
         try:
             repaired = self._repair_json(raw)
@@ -189,20 +205,54 @@ class GLMClient:
             return repaired
         except json.JSONDecodeError:
             pass
+        # 2.5 组合缺陷：字形缺陷 + 截断并存时，先修字形再补全
+        for desc, fixed in self._json_glyph_repairs(raw):
+            try:
+                combined = self._repair_json(fixed)
+                if isinstance(combined, dict):
+                    combined["_json_truncated"] = True
+                return combined
+            except json.JSONDecodeError:
+                continue
         # 3. 修复失败 → 增大 max_tokens 重试一次
         retry_tokens = (max_tokens * 2) if max_tokens else 2000
         logger.warning("GLM JSON 解析失败，增大 max_tokens=%d 重试一次", retry_tokens)
         raw2 = self.chat(system_prompt, user_prompt, temperature=temperature,
                          response_json=True, timeout=timeout, max_tokens=retry_tokens)
         if raw2 and raw2.strip():
+            r2 = self._strip_code_fence(raw2)
             try:
-                return json.loads(self._strip_code_fence(raw2))
+                return json.loads(r2)
             except json.JSONDecodeError:
+                for desc, fixed in self._json_glyph_repairs(r2):
+                    if fixed == r2:
+                        continue
+                    try:
+                        parsed2 = json.loads(fixed)
+                        logger.warning("GLM JSON 重试返回%s，修复后解析成功", desc)
+                        return parsed2
+                    except json.JSONDecodeError:
+                        continue
                 try:
-                    return self._repair_json(self._strip_code_fence(raw2))
+                    return self._repair_json(r2)
                 except json.JSONDecodeError:
                     pass
-        logger.error("GLM 返回非合法 JSON：%s", log_safe(raw, 500))
+                # 2.5b 组合缺陷（2026-12-19 E 类修复）：重试返回同样可能"字形+截断"
+                # 并存——第一次 raw 有此组合链（上方 2.5 步骤），r2 此前缺失，
+                # 24h 稳定性实测一次重试返回组合缺陷导致任务失败
+                for desc, fixed in self._json_glyph_repairs(r2):
+                    try:
+                        combined = self._repair_json(fixed)
+                        if isinstance(combined, dict):
+                            combined["_json_truncated"] = True
+                        logger.warning("GLM JSON 重试返回%s+截断，组合修复后解析成功", desc)
+                        return combined
+                    except json.JSONDecodeError:
+                        continue
+        # 日志 dump 修正（E 类配套）：重试过则 dump 重试返回（真正的失败载荷），
+        # 否则 dump 原始——此前固定 dump 第一次 raw，重试失败时误导排查。
+        # log_safe 脱敏保留（2026-12-18 扫描加固），与 E 类 dump 修正合并
+        logger.error("GLM 返回非合法 JSON：%s", log_safe(raw2 if raw2 and raw2.strip() else raw, 500))
         raise ValueError("大模型返回无法解析为 JSON（已尝试修复与重试）")
 
     @staticmethod
@@ -254,6 +304,132 @@ class GLMClient:
         if not suffix:
             raise json.JSONDecodeError("无需补全但仍非法", s, 0)
         return json.loads(s + suffix)
+
+    @staticmethod
+    def _fix_inner_quotes(raw: str) -> str:
+        """修复字符串值内部未转义的双引号（GLM 引用原文短语时偶发）。
+
+        状态机扫描：处于字符串内遇到的引号，看其后第一个非空白字符——
+        是 , } ] : 之一或已到结尾，判定为该字符串的收尾引号；否则判定为
+        内部引号，补 \\ 转义。已转义序列原样保留。仅在直接解析失败后
+        调用，对合法 JSON 恒等无害。
+        """
+        out: list[str] = []
+        i, n = 0, len(raw)
+        in_str = False
+        while i < n:
+            ch = raw[i]
+            if in_str and ch == "\\":
+                out.append(ch)
+                if i + 1 < n:
+                    out.append(raw[i + 1])
+                    i += 2
+                    continue
+            if ch == '"':
+                if not in_str:
+                    in_str = True
+                    out.append(ch)
+                else:
+                    j = i + 1
+                    while j < n and raw[j] in " \t\r\n":
+                        j += 1
+                    if j >= n or raw[j] in ",}]:":
+                        in_str = False
+                        out.append(ch)
+                    else:
+                        out.append('\\"')
+            else:
+                out.append(ch)
+            i += 1
+        return "".join(out)
+
+    @staticmethod
+    def _fix_missing_open_quote(raw: str) -> str:
+        """修复值缺失左引号的字形缺陷："key":：中文…… 形。
+
+        模型偶发把全角冒号紧跟半角冒号输出（值的开头 ASCII 引号丢失）。
+        仅当冒号后紧跟 CJK/全角字符（合法 JSON 值不可能以此开头）时补开引号，
+        避免 URL（http:）、时间等 ASCII 场景误插。仅在解析失败后调用，
+        误插也会因 loads 失败被自然拒绝。
+        """
+        return re.sub(r'(?<=:)(?=[一-鿿　-〿＀-￯])', ' "', raw)
+
+    @staticmethod
+    def _fix_orphan_values(raw: str) -> str:
+        """修复对象内键名丢失、只剩孤值的字形缺陷（2026-12-19 验收定位，
+        GLM 偶发把 "content": 整个键名吞掉）：
+
+            {"move_type":"应用价值","","source_sections":[]}
+
+        值字符串直接占了键位。括号栈状态机判定：对象内处于"期待键"状态时，
+        字符串结束后第一个非空白字符不是 ':' → 判为孤值，在其开头引号前插
+        "_orphan": 补成合法键值对。语义层对该键无感知（归一化读不到
+        content 走"语步无内容（可空）"优雅降级）。合法 JSON 中期待键状态
+        的字符串后必跟 ':'（语法强制），故对合法输入恒等无害。
+        """
+        out: list[str] = []
+        stack: list[str] = []  # "K"=对象期待键 "V"=对象期待值 "A"=数组
+        i, n = 0, len(raw)
+        in_str = False
+        escape = False
+        str_out_pos = 0  # 当前字符串开头引号在 out 中的下标
+        while i < n:
+            ch = raw[i]
+            if in_str:
+                out.append(ch)
+                if escape:
+                    escape = False
+                elif ch == "\\":
+                    escape = True
+                elif ch == '"':
+                    in_str = False
+                    j = i + 1
+                    while j < n and raw[j] in " \t\r\n":
+                        j += 1
+                    nxt = raw[j] if j < n else ""
+                    if stack and stack[-1] == "K" and nxt != ":":
+                        # 键位孤值：前插 _orphan 键名，本字符串降为它的值
+                        out.insert(str_out_pos, '"_orphan": ')
+                        stack[-1] = "V"  # 后续 , 或 } 按值结束处理
+                i += 1
+                continue
+            if ch == '"':
+                in_str = True
+                str_out_pos = len(out)
+                out.append(ch)
+            elif ch == "{":
+                stack.append("K")
+                out.append(ch)
+            elif ch == "[":
+                stack.append("A")
+                out.append(ch)
+            elif ch in "}]":
+                if stack:
+                    stack.pop()
+                out.append(ch)
+            elif ch == ":":
+                if stack and stack[-1] == "K":
+                    stack[-1] = "V"
+                out.append(ch)
+            elif ch == ",":
+                if stack and stack[-1] == "V":
+                    stack[-1] = "K"
+                out.append(ch)
+            else:
+                out.append(ch)
+            i += 1
+        return "".join(out)
+
+    @staticmethod
+    def _json_glyph_repairs(raw: str):
+        """已知 JSON 字形缺陷修复变体生成器：输出 (说明, 修复文本) 序列。"""
+        moq = GLMClient._fix_missing_open_quote(raw)
+        ov = GLMClient._fix_orphan_values(raw)
+        yield "含字符串内部未转义引号", GLMClient._fix_inner_quotes(raw)
+        yield "值缺失左引号", moq
+        yield "既缺左引号又含内部未转义引号", GLMClient._fix_inner_quotes(moq)
+        yield "对象内键名丢失孤值", ov
+        yield "孤值叠加内部未转义引号", GLMClient._fix_inner_quotes(ov)
 
 
 # 单例

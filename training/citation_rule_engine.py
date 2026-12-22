@@ -57,19 +57,22 @@ def matched_sources(rule: Rule, sentence: str) -> set:
 def verify_and_adjust_citations(
     citations: List[Dict[str, Any]],
     rule_lib: RuleLib,
+    profile=None,
 ) -> Dict[str, Any]:
     """引用句后置规则引擎：校验 + 调分 + 冲突检测。
 
     Args:
         citations: [{sentence, sentiment/intent, confidence, ...}] LLM标注后的引用句
         rule_lib: RuleLib（从yaml加载，含pattern_rules）
+        profile: 请求级 CitationProfile 快照（防并发全局切换竞态，2026-12-19；
+                  不传回退读全局，训练/单测等单线程场景行为不变）
     Returns:
         {
             "adjusted": [{...同输入, label可能被调分, confidence更新, evidence, adjustments}],
             "conflicts": [待二次审核的索引],
         }
     """
-    p = get_citation_profile()
+    p = profile or get_citation_profile()
     labels = p.labels
     label_field = p.label_field
     rules = rule_lib.pattern_rules

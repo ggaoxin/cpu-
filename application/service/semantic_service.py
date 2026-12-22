@@ -634,8 +634,13 @@ class SemanticApplicationService(ISemanticService):
         from training.rule_lib import RuleLib
         from training.move_classifier import classify_full
 
-        # 按功能点切换语言 profile（mr_zh_abstract→中文，mr_en_abstract→英文）
-        set_profile_by_code(code)
+        # 按功能点切换语言 profile（mr_zh_abstract→中文，mr_en_abstract→英文）。
+        # 2026-12-19 并发竞态修复：取返回值作请求级快照并显式传参贯穿管线
+        # （classify_full→verify_and_adjust/审核等），不再依赖全局单例——
+        # 多请求共享 worker 进程时全局 _current 会被并发互切（zh 请求在 GLM
+        # 主调用 2-4s 窗口内被 en 请求切走 → moves/分句/审核合法集错乱 →
+        # 冲突审核把 '研究结果' 误判非法 raise → 任务级 500，聚合并发实测复现）
+        _profile_snap = set_profile_by_code(code)
         result = SemanticResult(code=code, name=fp.name)
         # 校验单篇文本输入
         user_payload = self._build_user_payload(fp.input_type, request)
@@ -685,6 +690,7 @@ class SemanticApplicationService(ISemanticService):
             do_review=True,
             domain=request.meta.get("domain") if request.meta else None,
             client=self._glm,
+            profile=_profile_snap,  # 请求级快照（防并发全局切换竞态）
         )
 
         if res.get("failed"):
@@ -5897,20 +5903,23 @@ class SemanticApplicationService(ISemanticService):
         from pathlib import Path as _Path
         from config.settings import settings as _settings
 
-        set_citation_profile_by_code(code)
-        from training.citation_profile import get_citation_profile
+        # 2026-12-19 并发竞态修复：取返回值作请求级快照。citation profile 同为
+        # 全局单例，多请求共享 worker 时会被并发互切（审核合法集被切错 → 非法
+        # 标签 raise → 任务级 500）；快照后本请求内不再读全局
+        _cp_snap = set_citation_profile_by_code(code)
         rule_lib_path = _Path(_settings.RULES_DIR) / fp.rule_path
         rule_lib = RuleLib.load(rule_lib_path)
-        engine_result = verify_and_adjust_citations(labeled, rule_lib)
+        engine_result = verify_and_adjust_citations(labeled, rule_lib, profile=_cp_snap)
 
         # ④b 冲突二次审核（GLM裁定，并发执行：多冲突时串行逐条曾占 ~17s，
-        # ThreadPoolExecutor 5 路并发后与单次审核同量级；strict=True 的
-        # 失败语义不变——ex.map 迭代时异常照常抛出）
+        # ThreadPoolExecutor 5 路并发后与单次审核同量级；审核失败语义
+        # 2026-12-19 起为回退 LLM 原判（conflict_review 内归一化/回退兜底），
+        # 不再让单句审核把整个任务打成 500）
         conflicts = engine_result["conflicts"]
         if conflicts:
             from training.conflict_review import review as conflict_review
             from concurrent.futures import ThreadPoolExecutor
-            p = get_citation_profile()
+            p = _cp_snap
             lf = "sentiment" if is_sentiment else "intent"
 
             def _review_one(ci: int):
@@ -6468,6 +6477,15 @@ class SemanticApplicationService(ISemanticService):
                    for batch in batches]
         batch_ds = self._glm_chat_batch(sysp, prompts, temperature=0.0,
                                         timeout=90.0, max_tokens=1500)
+        # 模型边界守卫（2026-12-19 与冲突审核回退修复配套）：批量标注**全部**
+        # 批次失败 = GLM 整体不可用，按契约 fail closed（禁止本地 fallback
+        # 标签编造业务结果）。部分失败仍走下方逐句补全/兜底（偶发单点失败
+        # 不拖垮整批）——此前全失败场景靠冲突审核的 strict raise 意外兜住，
+        # 审核改为回退原判后守卫移到此处，契约不变。
+        if batch_ds and all(d is None for d in batch_ds):
+            raise RuntimeError(
+                "引用句情感/意图标注 GLM 调用全部失败（模型不可用），"
+                "禁止本地兜底编造结果")
         all_results = []
         _pending = []  # 未被覆盖的引用句条目，统一并发补全
         for batch, d in zip(batches, batch_ds):

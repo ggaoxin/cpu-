@@ -189,7 +189,7 @@ def _split_span_clauses(text: str) -> List[str]:
     return out
 
 
-def relocate_fragment_tails(spans: Dict[str, str], abstract: str) -> tuple:
+def relocate_fragment_tails(spans: Dict[str, str], abstract: str, profile=None) -> tuple:
     """分句级语步片段的确定性口径校准（与 relocate_summary_tail_sentences 同一
     需求评审口径的片段粒度版）。
 
@@ -210,8 +210,10 @@ def relocate_fragment_tails(spans: Dict[str, str], abstract: str) -> tuple:
     英文浮动——"This study compares X and finds Y"整句被归 Results 导致
     Objective 空置；"Experiments show Y"被归 Methods）。
     返回 (调整后 spans, 改判说明列表)；无此语步的 profile 原样返回。
+    profile: 请求级快照（防并发全局切换竞态，2026-12-19；不传回退读全局，
+    训练/单测等单线程场景行为不变）。
     """
-    p = get_profile()
+    p = profile or get_profile()
     need = ("研究背景", "研究目的", "研究方法", "研究结果", "研究结论")
     en_need = ("Background", "Objective", "Methods", "Results", "Conclusion")
     if all(m in p.moves for m in en_need):
@@ -589,7 +591,8 @@ def _relocate_fragment_tails_en(spans: Dict[str, str], abstract: str) -> tuple:
     return spans, notes
 
 
-def relocate_summary_tail_sentences(sentences: List[str], final_labels: List[str]) -> int:
+def relocate_summary_tail_sentences(sentences: List[str], final_labels: List[str],
+                                    profile=None) -> int:
     """确定性口径校准：结果段末尾连续的总结性句子改判研究结论（需求评审口径）。
 
     "结果表明：数据A%；即使引入误差，数据B%，系统能力得到显著提升。"这类复合句
@@ -598,8 +601,9 @@ def relocate_summary_tail_sentences(sentences: List[str], final_labels: List[str
     仅从句子序列末尾向前扫描"研究结果"标签的连续块，命中总结性模式的句子改判
     "研究结论"（中间命中的结果句不动，避免误伤）；英文 profile 无此二语步则跳过。
     返回改判句数。
+    profile: 请求级快照（防并发全局切换竞态，2026-12-19）。
     """
-    p = get_profile()
+    p = profile or get_profile()
     if "研究结论" not in p.moves or "研究结果" not in p.moves:
         return 0
     changed = 0
@@ -617,9 +621,10 @@ def relocate_summary_tail_sentences(sentences: List[str], final_labels: List[str
     return changed
 
 
-def _deterministic_checks(abstract: str, sentences: List[str], spans: Dict[str, str]) -> List[str]:
+def _deterministic_checks(abstract: str, sentences: List[str], spans: Dict[str, str],
+                          profile=None) -> List[str]:
     """确定性校验，返回发现的问题清单（可自动修正的在此处修正并记录）。"""
-    p = get_profile()
+    p = profile or get_profile()
     moves = p.moves
     issues: List[str] = []
     # 1. 标签合法
@@ -666,6 +671,7 @@ def verify_and_adjust(
     llm_output: Dict[str, str],
     rule_lib: RuleLib,
     domain: Optional[str] = None,
+    profile=None,
 ) -> Dict[str, Any]:
     """主入口：校验 + 调分 + 冲突检测。
 
@@ -674,8 +680,11 @@ def verify_and_adjust(
       sentences: 逐句分析 [{text, llm_label, rule_suggestion, scores, evidence, conflict, consensus, adjustments}]
       conflicts: 待二次审核的句子索引列表
       deterministic_issues: 确定性校验发现的问题
+    profile: 请求级 Profile 快照（防并发全局切换竞态，2026-12-19：zh/en 请求
+    共享 worker 进程时全局单例会被互切，本函数在 GLM 主调用 2-4s 之后执行，
+    恰在竞态窗口内——moves/分句器/特征被切错会错判语步甚至任务级 500）。
     """
-    p = get_profile()
+    p = profile or get_profile()
     moves = p.moves
     spans = {m: (llm_output.get(m) or "") for m in moves}
     sentences = p.seg.segment(abstract)
@@ -756,7 +765,7 @@ def verify_and_adjust(
         if llm_lab:
             seen_moves[llm_lab] = True
 
-    issues = _deterministic_checks(abstract, sentences, spans)
+    issues = _deterministic_checks(abstract, sentences, spans, profile=p)
 
     return {
         "final_spans": spans,            # 确定性修正后（暂未做规则覆盖）
@@ -766,9 +775,9 @@ def verify_and_adjust(
     }
 
 
-def reassemble_spans(abstract: str, sentence_labels: List[str]) -> Dict[str, str]:
+def reassemble_spans(abstract: str, sentence_labels: List[str], profile=None) -> Dict[str, str]:
     """按逐句标签重新拼装 spans（冲突审核回填后用）。保持句子原序。"""
-    p = get_profile()
+    p = profile or get_profile()
     sentences = p.seg.segment(abstract)
     buckets: Dict[str, List[str]] = {m: [] for m in p.moves}
     for s, lab in zip(sentences, sentence_labels):

@@ -29,12 +29,17 @@ logger = logging.getLogger(__name__)
 # 句序号、背景被小句对齐层顺势吞并方法内容）。修复：去空白+去标点后在
 # 原文做唯一窗口匹配，命中则回写原文切片（含紧邻尾标点），歧义/未命中
 # 原样返回不硬修）
-def _call_llm(abstract: str, rule_lib: RuleLib, temperature: float, client=None) -> tuple:
+def _call_llm(abstract: str, rule_lib: RuleLib, temperature: float, client=None,
+              profile=None) -> tuple:
     """GLM 主调用（prompt 只含抽象判定原则，不逐条拼规则）。
 
     返回 (spans, ok)。GLM 调用失败时直接抛出异常，不使用本地规则代替。
+    profile: 请求级 Profile 快照。并发下多请求共享进程时 get_profile() 全局
+    单例会被并发切换（zh/en 互踩，GLM 主调用 2-4s 窗口内被切走后 moves 键
+    错乱、审核合法集错判 → 任务级 500，2026-12-19 聚合并发实测复现），
+    由 classify_full 请求入口快照后显式传入。
     """
-    p = get_profile()
+    p = profile or get_profile()
     system_prompt = rule_lib.render_principles_prompt() + rule_lib.render_few_shot()
     user_prompt = p.classify_user_prompt.format(abstract=abstract)
     model_client = client or glm_client
@@ -80,21 +85,26 @@ def classify_full(
     do_review: bool = True,
     domain: Optional[str] = None,
     client=None,
+    profile=None,
 ) -> Dict[str, Any]:
     """完整分类流程，返回 spans + 证据 + 置信度。
 
     do_review: 是否对冲突句触发二次审核（训练批量评估时可关闭以省调用，
                但默认开启以测量真实系统效果）。
+    profile:   请求级 Profile 快照（防并发全局切换竞态，见 _call_llm 注释）。
+               不传时回退读全局（训练/单测等单线程场景行为不变）。
     """
+    p = profile or get_profile()
     model_client = client or glm_client
-    spans_llm, llm_ok, llm_conf = _call_llm(abstract, rule_lib, temperature, model_client)
+    spans_llm, llm_ok, llm_conf = _call_llm(abstract, rule_lib, temperature, model_client,
+                                            profile=p)
     # 标点修复（2026-11-30）：LLM 摘录偶发丢逗号 → 非逐字 → 下游逐字校验/
     # 小句切分/定位全链失守。出仓前统一修复回原文切片（唯一命中才修）
     spans_llm = {m: repair_span_verbatim(v, abstract) for m, v in spans_llm.items()}
-    res = verify_and_adjust(abstract, spans_llm, rule_lib, domain=domain)
+    res = verify_and_adjust(abstract, spans_llm, rule_lib, domain=domain, profile=p)
 
     sent_analysis = res["sentences"]
-    sentences = get_profile().seg.segment(abstract)
+    sentences = p.seg.segment(abstract)
     final_labels: List[str] = [sa["llm_label"] for sa in sent_analysis]
 
     n_conflicts = 0
@@ -112,6 +122,9 @@ def classify_full(
                 temperature=temperature,
                 client=model_client,
                 strict=True,
+                # 合法标签集用请求入口的快照，不走全局（并发竞态会把
+                # zh 请求的合法判集切到 en，'研究结果' 被误判非法 raise）
+                valid_labels=p.moves,
             )
             final_labels[i] = r["final_label"]
             sa["review_label"] = r["final_label"]
@@ -127,19 +140,19 @@ def classify_full(
     # 数据+总结落点复合句被分句器切开后的尾子句）改判研究结论。LLM 与冲突审核对
     # 该落点判定不稳定，按确定规则校准；英文 profile 无此语步对则跳过。
     from training.rule_engine import relocate_summary_tail_sentences
-    _n_relocated = relocate_summary_tail_sentences(sentences, final_labels)
+    _n_relocated = relocate_summary_tail_sentences(sentences, final_labels, profile=p)
     if _n_relocated:
         res.setdefault("deterministic_issues", []).append(
             f"结果段末 {_n_relocated} 个总结性句子已按口径改判研究结论")
 
-    final_spans = reassemble_spans(abstract, final_labels)
+    final_spans = reassemble_spans(abstract, final_labels, profile=p)
     # 分句级语义片段保留（2026-11-06 用户定稿）：reassemble_spans 按整句重组
     # 会把 LLM 拆好的片段（如"本文针对X问题"=目的 / "采用Y策略"=方法）合并
     # 回整句归单一语步。LLM 片段覆盖语步数 ≥ 重组结果时优先 LLM 片段输出
     # （相也要优先：语步数相同但片段粒度更细；仅当引擎裁决/复核救回了 LLM
     # 漏掉的语步（重组非空更多）才用整句重组）。前提：每个非空片段都是
     # 原文的逐字子串（去空白比较），否则回退重组版由归一化层吸附到小句边界
-    _p = get_profile()
+    _p = p  # 请求级快照（防并发全局切换）
     _llm_nonempty = sum(1 for v in spans_llm.values() if v and v.strip())
     _reassembled_nonempty = sum(1 for v in final_spans.values() if v and v.strip())
     if _llm_nonempty and _llm_nonempty >= _reassembled_nonempty:
@@ -155,7 +168,7 @@ def classify_full(
     # LLM 片段还是整句重组）上补齐同口径的小句级规则：结果尾部总结性小句→结论、
     # 背景尾部宣言小句→目的、目的中步骤小句→方法
     from training.rule_engine import relocate_fragment_tails
-    final_spans, _frag_notes = relocate_fragment_tails(final_spans, abstract)
+    final_spans, _frag_notes = relocate_fragment_tails(final_spans, abstract, profile=p)
     if _frag_notes:
         res.setdefault("deterministic_issues", []).extend(_frag_notes)
     n_sent = max(1, len(sentences))
