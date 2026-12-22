@@ -58,11 +58,8 @@ class Settings:
     # 运行版本（2026-12-16 性能测试定稿）：full=完整精度版（多次 GLM 复核链路，
     # 正式生产行为）；perf=性能测试版（单次 GLM 调用+本地组装，质量允许
     # 下降、接口与输出结构保持兼容）。响应 meta.edition 与 /health 同步暴露
-    # 当前口径。
-    # 2026-12-22 暂时写死 perf（用户要求）：不走 os.getenv，环境变量/.env
-    # 一律无效。恢复开关改回：
-    #   EDITION: str = (os.getenv("SEMANTIC_EDITION", "perf") or "perf").strip().lower() or "perf"
-    EDITION: str = "perf"
+    # 当前口径。2026-12-22 性能验收完成后恢复 env 开关，部署级切换。
+    EDITION: str = (os.getenv("SEMANTIC_EDITION", "full") or "full").strip().lower() or "full"
 
     # ---- 数据库 ----
     # 生产环境使用 MySQL 8：mysql+pymysql://user:password@mysql:3306/semantic_toolkit
