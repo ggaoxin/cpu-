@@ -9,6 +9,7 @@ import OnlineTester from './components/OnlineTester.vue'
 import VisualizationModal from './components/VisualizationModal.vue'
 import { modesFor, responseFor, supportsVisualization } from './utils/tooling'
 import { appPath } from './services/api'
+import { notifyRouteChange, isInIframe } from './messenger'
 
 // The last tool-definition patch in V7.74 is the source of truth for both the
 // page heading and its sidebar label. Keeping one label source prevents tiny
@@ -28,6 +29,10 @@ function toolIdFromLocation(): string {
   return match && tools[match[1]] ? match[1] : ''
 }
 const activeId = ref(toolIdFromLocation() || 'zh-abstract-move')
+// 门户嵌入模式（文档 5.3/12.2）：门户 iframe 地址附加 embed=true ——嵌入时
+// 隐藏子系统自身侧栏/面包屑/页脚（统一导航由门户提供），独立打开保持原样；
+// 无 embed 参数但确在 iframe 内时也按嵌入处理（门户未带参的兜底）
+const embedded = new URLSearchParams(window.location.search).get('embed') === 'true' || isInIframe
 // 侧栏开关:桌面端=收起/展开左栏;移动端(≤900px)=抽屉滑出/收起
 const sidebarOpen = ref(true)
 if (typeof window !== 'undefined' && window.innerWidth <= 900) sidebarOpen.value = false
@@ -51,6 +56,7 @@ function selectTool(id: string) {
   currentResponse.value = null
   history.pushState({}, '', appPath(`/tool/${id}`))
   document.title = `${tools[id].title} · 语义计算工具库`
+  if (embedded) notifyRouteChange(`/tool/${id}`)   // 门户同步 ?subPath（刷新恢复）
   content.value?.scrollTo({ top: 0 })
 }
 
@@ -61,6 +67,7 @@ window.addEventListener('popstate', () => {
     activeId.value = id
     modalOpen.value = false
     document.title = `${tools[id].title} · 语义计算工具库`
+    if (embedded) notifyRouteChange(`/tool/${id}`)
   }
 })
 function visualize(response: unknown) { currentResponse.value = response; modalPreview.value = false; modalOpen.value = true }
