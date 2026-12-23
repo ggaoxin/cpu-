@@ -9,7 +9,7 @@ import OnlineTester from './components/OnlineTester.vue'
 import VisualizationModal from './components/VisualizationModal.vue'
 import { modesFor, responseFor, supportsVisualization } from './utils/tooling'
 import { appPath } from './services/api'
-import { notifyRouteChange, isInIframe } from './messenger'
+import { notifyRouteChange, isInIframe, on as onPortalMessage, Action as PortalAction } from './messenger'
 
 // The last tool-definition patch in V7.74 is the source of truth for both the
 // page heading and its sidebar label. Keeping one label source prevents tiny
@@ -58,6 +58,21 @@ function selectTool(id: string) {
   document.title = `${tools[id].title} · 语义计算工具库`
   if (embedded) notifyRouteChange(`/tool/${id}`)   // 门户同步 ?subPath（刷新恢复）
   content.value?.scrollTo({ top: 0 })
+}
+
+// 门户下行（文档 15.4）：PAGE_READY 后门户下发 { code, subPath?, isMobile } ——
+// 深链恢复：刷新门户页时它把 subPath 透传回来，我们据此恢复对应工具页
+if (embedded) {
+  onPortalMessage(PortalAction.ROUTE_CHANGE, (data) => {
+    const sub = String(data?.subPath || '')
+    const m = sub.match(/\/tool\/([a-z0-9-]+)/)
+    if (m && tools[m[1]] && m[1] !== activeId.value) {
+      activeId.value = m[1]
+      modalOpen.value = false
+      history.replaceState({}, '', appPath(`/tool/${m[1]}`))
+      document.title = `${tools[m[1]].title} · 语义计算工具库`
+    }
+  })
 }
 
 // 浏览器返回/前进：按当前 URL 恢复工具（pushState 路由的配套监听）
