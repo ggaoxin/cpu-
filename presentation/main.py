@@ -113,11 +113,16 @@ def create_app() -> FastAPI:
                 "API_AUTH_ENABLED=true 并配置强随机 API_KEYS（≥32 字节）！")
         yield
 
+    # 渗透修复（2026-12-23 中危）：Swagger 文档默认关闭——未授权翻查 API 文档
+    # 可获取全部接口参数细节（报告 4.2.1）。开发调试需开启时设 SWAGGER_ENABLED=true
     app = FastAPI(
         title=settings.APP_NAME,
         version=settings.APP_VERSION,
         description="面向科技文献全生命周期的语义计算工具库（10 功能项 / 19 功能点）",
         lifespan=lifespan,
+        docs_url="/docs" if settings.SWAGGER_ENABLED else None,
+        redoc_url="/redoc" if settings.SWAGGER_ENABLED else None,
+        openapi_url="/openapi.json" if settings.SWAGGER_ENABLED else None,
     )
 
     app.add_middleware(
@@ -136,7 +141,9 @@ def create_app() -> FastAPI:
     # 开启：config/.env 设 API_AUTH_ENABLED=true + API_KEYS=key1,key2
     # 请求头 X-API-Key 携带任一密钥即通过；/health 与 /docs 系列豁免。
     if settings.API_AUTH_ENABLED:
-        _PUBLIC_PATHS = ("/health", "/docs", "/openapi.json", "/redoc")
+        # 渗透修复（2026-12-23）：/docs 系列移出豁免——文档开关开启时同样
+        # 要求 X-API-Key（默认关闭时路由本身 404）
+        _PUBLIC_PATHS = ("/health",)
 
         @app.middleware("http")
         async def api_key_guard(request, call_next):
@@ -183,6 +190,26 @@ def create_app() -> FastAPI:
     # 的 text/plain "Internal Server Error" 裸 500 返回（无业务信封、无脱敏）。
     # 现在统一包装为业务错误信封；堆栈只进服务端日志，不外泄内部细节。
     from fastapi.responses import JSONResponse
+
+    # 渗透修复（2026-12-23 低危：默认报错页信息泄露）：未匹配路由统一业务
+    # 信封 404（不落框架/Nginx 默认页，不泄露服务器类型版本）
+    from fastapi import Request
+    from fastapi.responses import JSONResponse
+
+    @app.exception_handler(404)
+    async def not_found_handler(request: Request, exc):
+        return JSONResponse(status_code=404, content={
+            "code": 40401, "message": "请求的资源不存在（路径或方法有误）", "data": None})
+
+    # 指纹剥离：响应头去 server/x-powered-by（覆盖全部出口，含异常路径）
+    @app.middleware("http")
+    async def strip_server_fingerprint(request, call_next):
+        response = await call_next(request)
+        # MutableHeaders 无 pop 方法，用 delitem（键不存在时忽略）
+        for _h in ("server", "x-powered-by"):
+            if _h in response.headers:
+                del response.headers[_h]
+        return response
 
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(request, exc: Exception):  # noqa: BLE001

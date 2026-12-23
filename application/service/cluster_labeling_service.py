@@ -336,6 +336,32 @@ def execute_cluster_labeling(
                   for ps in phrase_sets
                   if isinstance(ps, dict) and ps.get("topic_name")
                   and str(ps.get("input_source") or "") == "move_aligned"}
+    # 语言参数前移（2026-12-23 用户反馈：选"英文"输出仍是中文标签）——直采
+    # 路径此前完全不读 language_type 就把中文簇名当标签返回。选 en 且簇名
+    # 为中文时，LLM 把簇名译为英文综述级标签（术语保留原文不意译）
+    _lang_direct = str(params.get("language_type") or "auto").strip().lower()
+    if move_named and _lang_direct == "en" \
+            and any(re.search(r"[一-鿿]", name) for name in move_named.values()):
+        try:
+            _renamed = glm_client.chat_json(
+                "你是科技文献聚类标签翻译专家。把给定的中文类簇标签译为英文标签："
+                "术语用领域标准英文表达（如 无监督聚类→Unsupervised Clustering、"
+                "深度学习→Deep Learning），保持标签的概括性与区分度，不超过 8 个"
+                "英文词。只输出JSON：{\"labels\":[{\"cluster_id\":\"原ID\",\"label\":\"English Label\"}]}",
+                "\n".join(f"- {mark_untrusted(cid)}: {mark_untrusted(name)}"
+                           for cid, name in move_named.items()),
+                temperature=0.0, timeout=60.0, max_tokens=400)
+            _rows = (_renamed.get("data") or {}).get("labels") if isinstance(_renamed, dict) else None
+            if _rows is None and isinstance(_renamed, dict):
+                _rows = _renamed.get("labels")
+            for _r in (_rows or []):
+                if isinstance(_r, dict):
+                    _cid = str(_r.get("cluster_id") or "").strip()
+                    _en = str(_r.get("label") or "").strip()
+                    if _cid in move_named and _en and not re.search(r"[一-鿿]", _en):
+                        move_named[_cid] = _en
+        except Exception as _e:  # noqa: BLE001  翻译失败保留中文簇名（不阻塞）
+            import logging; logging.getLogger(__name__).warning("标签英文重命名失败，保留簇名原文: %s", _e)
     if move_named:
         labels = []
         cluster_phrases = {}
@@ -646,7 +672,7 @@ def execute_cluster_labeling(
             "labels": labels,
             "cluster_count": len(labels),
             "generated_label_count": len(labels),
-            "parameters": {"label_length_limit": 12, "language_type": "auto",
+            "parameters": {"label_length_limit": 12, "language_type": _lang_direct,
                             "mode": "move_aligned_direct", "threshold_mode": _thr_mode,
                             # auto 模式不回填数值（2026-11-04：前端弹窗差异阈值
                             # 显示 0.75 误导——参数面板与优化结果同口径）

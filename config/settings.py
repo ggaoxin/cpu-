@@ -60,6 +60,10 @@ class Settings:
     # 下降、接口与输出结构保持兼容）。响应 meta.edition 与 /health 同步暴露
     # 当前口径。2026-12-22 性能验收完成后恢复 env 开关，部署级切换。
     EDITION: str = (os.getenv("SEMANTIC_EDITION", "full") or "full").strip().lower() or "full"
+    # Swagger/API 文档开关（2026-12-23 渗透修复：中危"Swagger 未授权访问"）：
+    # true=暴露 /docs /redoc /openapi.json（开发调试用）；false=三路由 404（生产）。
+    # 即便 true，鉴权开启时文档路由也要求 X-API-Key（不再豁免）
+    SWAGGER_ENABLED: bool = os.getenv("SWAGGER_ENABLED", "false").strip().lower() in ("1", "true", "yes")
 
     # ---- 数据库 ----
     # 生产环境使用 MySQL 8：mysql+pymysql://user:password@mysql:3306/semantic_toolkit
