@@ -6810,6 +6810,24 @@ class SemanticApplicationService(ISemanticService):
                 "X is defined as Y / X denotes Y / we define X as Y / X refers to Y / "
                 "we refer to X as Y / By X we mean Y / X is termed (named/called) Y / "
                 "X is a Y that…。\n"
+                # DEFT 语料 few-shot v2（2026-12-23 离线评测校准：400句抽样
+                # recall 0.495→0.700 / F1 0.641→0.759。核心口径=界说两形态：
+                # ①直接界说（is called/is/known as+部位）②功能性界说（全称缩写+
+                # 设立目的/产出物+学名）；非定义=事件叙述/文化主张/结构清单）
+                "【英文定义句两形态都要认】\n"
+                "直接界说：The study of the changes in ecosystem structure caused by "
+                "changes in the environment is called ecosystem dynamics. / "
+                "The primary organ of taste is the taste bud. / "
+                "Chondrocytes are found in spaces within the tissue called lacunae.\n"
+                "功能性界说：The General Agreement on Tariffs and Trade (GATT) was "
+                "established in 1947 to provide a forum in which nations could negotiate "
+                "reductions in tariffs.（全称缩写+设立目的=界说，非纯历史叙述）/ "
+                "The hypothalamus produces a polypeptide hormone known as antidiuretic "
+                "hormone (ADH).（产出物+学名=界说）\n"
+                "【英文非定义句】His policies in the 1660s established and supported the "
+                "Restoration colonies.（政策行为叙述）/ The antenna consists of four "
+                "components.（结构清单）/ Simulation results show a VSWR < 2.8.（结果）\n"
+                "判别要诀：读完后读者对某概念的内涵或所指更清楚了=定义句。\n"
                 "非定义句（不抽）：描述重要性/作用/意义（X是...的关键/重要环节/前提/核心）；"
                 "描述方法步骤/流程/操作（将X按...聚类 / 基于...进行）；陈述结果/发现（X是最好的 / "
                 "结果表明）；公式符号说明（式中：l0为初始学习率 / γ为衰减系数）；比较/引述/数据描述；"
