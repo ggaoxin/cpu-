@@ -145,28 +145,66 @@ def create_app() -> FastAPI:
         # 要求 X-API-Key（默认关闭时路由本身 404）
         _PUBLIC_PATHS = ("/health",)
 
+        # ---- 门户登录态双通道（2026-12-24，国科信统一用户中心对接）----
+        # 通道一 X-Portal-Token：前端从同域 Cookie portal_access_token 读门户
+        # access_token 放请求头，后端携 client_secret 签名调用户中心
+        # get-by-token 换用户信息（《统一用户中心开放授权接口文档 v2.5.2》§2.5）。
+        # UUC 四项配置齐全才生效（settings.UUC_*，默认全空=关闭）；
+        # 通道二 X-API-Key 原逻辑不变。任一通道通过即放行——用户中心抖动时
+        # 合法 APIKey 请求不受影响，绝不因新依赖锁死现有功能。
+        from infrastructure.security.uuc_client import uuc_client
+
+        def _force_workspace(request, workspace_id: str) -> None:
+            # 轻量租户（2026-11-24 漏洞修复 V1 第二层）：身份（工作区）从凭证派生，
+            # 客户端自报的 workspace_id 一律作废——把查询串里的 workspace_id
+            # 替换成派生值，所有按 workspace 过滤的端点自动隔离（报告建议
+            # "禁止信任请求体/查询参数中的 workspace_id" 的单点强制实现）。
+            # 两条通道共用，保证门户通道同样不吃自报工作区。
+            from urllib.parse import parse_qsl, urlencode
+            request.state.workspace_id = workspace_id
+            params = dict(parse_qsl(request.scope.get("query_string", b"").decode("latin-1")))
+            if params.get("workspace_id") != workspace_id:
+                params["workspace_id"] = workspace_id
+                request.scope["query_string"] = urlencode(params).encode("latin-1")
+
         @app.middleware("http")
         async def api_key_guard(request, call_next):
             if request.url.path.startswith(_PUBLIC_PATHS):
                 return await call_next(request)
+            # ---- 通道一：门户登录态（仅在 UUC 配置齐全时尝试）----
+            portal_token = request.headers.get("X-Portal-Token", "").strip()
+            if portal_token and uuc_client.ready:
+                try:
+                    portal_user = await uuc_client.get_user_by_token(portal_token)
+                except Exception:  # noqa: BLE001 - UUCTokenInvalid/UUCUnavailable 均降级
+                    # token 无效或用户中心不可达：不在此拒绝——落到通道二
+                    # 由 X-API-Key 兜底（用户中心故障不能锁死业务）
+                    portal_user = None
+                if portal_user is not None:
+                    # 用户身份入 request.state 供审计；门户用户暂落默认工作区
+                    # （后续如需按门户机构/用户映射多租户，在这里改派生规则）
+                    request.state.portal_user = {
+                        "id": portal_user.get("id"),
+                        "username": portal_user.get("username"),
+                        "nickname": portal_user.get("nickname"),
+                        "org": portal_user.get("org"),
+                    }
+                    _force_workspace(request, settings.DEFAULT_WORKSPACE_ID)
+                    return await call_next(request)
+            # ---- 通道二：X-API-Key（2026-09-12 原逻辑，行为不变）----
             provided = request.headers.get("X-API-Key", "")
             if not (provided and provided in settings.API_KEYS):
                 from fastapi.responses import JSONResponse
+                msg = ("未授权：门户登录态与 X-API-Key 均无效"
+                       if (portal_token and uuc_client.ready)
+                       else "未授权：缺少或无效的 X-API-Key 请求头")
                 return JSONResponse(
                     status_code=401,
-                    content={"code": 40101, "message": "未授权：缺少或无效的 X-API-Key 请求头"},
+                    content={"code": 40101, "message": msg},
                 )
-            # 轻量租户（2026-11-24 漏洞修复 V1 第二层）：身份（工作区）从密钥派生，
-            # 客户端自报的 workspace_id 一律作废——把查询串里的 workspace_id
-            # 替换成派生值，所有按 workspace 过滤的端点自动隔离（报告建议
-            # "禁止信任请求体/查询参数中的 workspace_id" 的单点强制实现）。
-            from urllib.parse import parse_qsl, urlencode
-            derived_ws = settings.API_KEY_WORKSPACES.get(provided, settings.DEFAULT_WORKSPACE_ID)
-            request.state.workspace_id = derived_ws
-            params = dict(parse_qsl(request.scope.get("query_string", b"").decode("latin-1")))
-            if params.get("workspace_id") != derived_ws:
-                params["workspace_id"] = derived_ws
-                request.scope["query_string"] = urlencode(params).encode("latin-1")
+            _force_workspace(
+                request,
+                settings.API_KEY_WORKSPACES.get(provided, settings.DEFAULT_WORKSPACE_ID))
             return await call_next(request)
 
     @app.get("/health", tags=["系统"])

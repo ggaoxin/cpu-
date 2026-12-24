@@ -1,4 +1,5 @@
 import type { InputMode } from '../types'
+import { portalAccessToken } from '../messenger'
 
 export class ApiRequestError extends Error {
   status: number
@@ -82,6 +83,11 @@ function promptApiKey(): string {
 async function fetchWithApiKey(url: string, init: RequestInit): Promise<Response> {
   const key = storedApiKey()
   if (key) (init.headers as Record<string, string>)['X-API-Key'] = key
+  // 门户登录态（2026-12-24 统一用户中心对接）：同域部署时门户把 access_token
+  // 写入 Cookie portal_access_token，随请求透传给后端换取登录用户身份；
+  // 无 Cookie（独立部署/本地调试）时不带头，行为与原先完全一致
+  const portalToken = portalAccessToken()
+  if (portalToken) (init.headers as Record<string, string>)['X-Portal-Token'] = portalToken
   const response = await fetch(url, init)
   if (response.status === 401 && !init.headers?.['X-API-Key']) {
     const retryKey = promptApiKey()

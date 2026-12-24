@@ -198,6 +198,26 @@ class Settings:
     except Exception:  # noqa: BLE001 - 配置写错时按无映射处理，不阻断启动
         API_KEY_WORKSPACES: dict = {}
 
+    # ---- 统一用户中心（UUC）门户登录态（2026-12-24，国科信统一门户对接）----
+    # 业务场景（《统一用户中心开放授权接口文档 v2.5.2》§2.5）：门户通过
+    # OAuth2.0 完成登录后将 access_token 写入浏览器 Cookie（同域部署，
+    # 键名 portal_access_token），前端把它放 X-Portal-Token 请求头，后端
+    # 携带 client_secret 签名调 get-by-token 换当前登录用户信息。
+    # 四项配置齐全（UUC_ENABLED + BASE_URL + CLIENT_ID + CLIENT_SECRET）
+    # 才启用；默认全空 = 关闭，鉴权行为与现状完全一致（零影响）。
+    # 密钥到位后仅需在 config/.env 补这四行，无需改代码。
+    UUC_ENABLED: bool = os.getenv("UUC_ENABLED", "false").strip().lower() in ("1", "true", "yes")
+    UUC_BASE_URL: str = os.getenv("UUC_BASE_URL", "").strip().rstrip("/")
+    UUC_CLIENT_ID: str = os.getenv("UUC_CLIENT_ID", "").strip()
+    UUC_CLIENT_SECRET: str = os.getenv("UUC_CLIENT_SECRET", "").strip()
+    # token→用户信息本地缓存 TTL（秒）：避免每个请求都打用户中心；与门户
+    # access_token 有效期相比可忽略，注销后最多 TTL 秒内仍可用（可按需调小）
+    UUC_TOKEN_CACHE_TTL: int = int(os.getenv("UUC_TOKEN_CACHE_TTL", "300"))
+    # 无效 token 负缓存 TTL（秒）：防止无效 token 反复穿透到用户中心
+    UUC_NEG_CACHE_TTL: int = int(os.getenv("UUC_NEG_CACHE_TTL", "60"))
+    # 调用用户中心超时（秒）：中间件同步等待，不宜过长
+    UUC_TIMEOUT_SECONDS: float = float(os.getenv("UUC_TIMEOUT_SECONDS", "5"))
+
     STRUCTURE_DEPENDENT_TOOLS: frozenset = frozenset({'citation-intent', 'citation-sentiment'})
 
     def should_use_light(self, tool_id: str) -> bool:
