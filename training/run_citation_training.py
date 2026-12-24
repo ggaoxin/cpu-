@@ -1,4 +1,3 @@
-from infrastructure.security.safe_io import safe_read_text, safe_read_json, resolve_safe_path  # 扫描加固(2026-12-18)
 """引用句识别训练入口（复用语步识别的训练框架）。
 
 用法：
@@ -16,6 +15,8 @@ from infrastructure.security.safe_io import safe_read_text, safe_read_json, reso
   [{"sentence":"引用句", "sentiment":"支持", "intent":"用于背景介绍"}, ...]
 """
 from __future__ import annotations
+
+from infrastructure.security.safe_io import safe_read_text, safe_read_json, resolve_safe_path  # 扫描加固(2026-12-18)
 
 import argparse
 import json
@@ -205,7 +206,7 @@ def main():
 
     # 默认gold路径
     gold_file = args.gold or str(RULES_DIR / "citation_recognition" / f"gold_{args.code}.json")
-    if not Path(gold_file).exists():
+    if not resolve_safe_path(gold_file).exists():
         print(f"gold文件不存在: {gold_file}")
         print(f"请准备gold数据（格式：[{{sentence:...,sentiment/intent:...}}]）")
         return

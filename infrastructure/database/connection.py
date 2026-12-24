@@ -95,9 +95,20 @@ class Database:
         finally:
             connection.close()
 
+    # 2026-12-24 扫描修复（SQL 注入·ISSUE 报点 execute(statement)）：
+    # schema 来源白名单化——只允许随库分发的两个固定文件，路径规范化后
+    # 必须仍在包目录内（双保险），杜绝任何外部 SQL 进入 execute 链
+    _SCHEMA_FILES = frozenset({"schema_mysql.sql", "schema_sqlite.sql"})
+
     def initialize(self) -> None:
         schema_name = "schema_mysql.sql" if self.dialect == "mysql" else "schema_sqlite.sql"
-        schema = (Path(__file__).parent / schema_name).read_text(encoding="utf-8")
+        if schema_name not in self._SCHEMA_FILES:  # 白名单校验
+            raise ValueError(f"非法 schema 文件名：{schema_name}")
+        _pkg_dir = Path(__file__).resolve().parent
+        schema_path = (_pkg_dir / schema_name).resolve()
+        if not schema_path.is_relative_to(_pkg_dir):  # 路径规范化校验
+            raise ValueError("schema 路径越界")
+        schema = schema_path.read_text(encoding="utf-8")
         connection = self._connect()
         try:
             if self.dialect == "sqlite":

@@ -2432,11 +2432,12 @@ class ToolIntegrationService:
             # 直接 open 读取。只允许项目内受控目录（runtime 上传/导出/output），
             # 其余路径拒绝重抽（回落实体组装，不报错不读盘）。
             from config.settings import settings as _st
-            _real = _os.path.realpath(t)
+            from pathlib import Path as _Path
+            # 2026-12-24 扫描修复：pathlib 标准 API（resolve + is_relative_to）
+            _real = _Path(t).resolve()
             _allowed_roots = tuple(
-                _os.path.realpath(str(_st.PROJECT_ROOT / sub))
-                for sub in ("output", "runtime"))
-            if not _real.startswith(_allowed_roots):
+                (_st.PROJECT_ROOT / sub).resolve() for sub in ("output", "runtime"))
+            if not any(_real == r or _real.is_relative_to(r) for r in _allowed_roots):
                 logger.warning("上游路径重抽被拒绝（越界路径）：%s", t[:120])
                 return ""
             if not _os.path.exists(t):

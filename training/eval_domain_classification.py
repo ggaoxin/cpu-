@@ -26,6 +26,9 @@ from infrastructure.llm.glm_client import glm_client  # noqa: E402
 from infrastructure.rule_engine.rule_loader import rule_loader  # noqa: E402
 from config.settings import settings
 
+from infrastructure.security.safe_io import (  # 2026-12-24 扫描修复：路径遍历
+    resolve_safe_path, safe_open, safe_read_json, safe_write_text)
+
 PAPERS = str(settings.DATA_DIR / "professional_domain_classification_32x2_zh_simple.json")
 GOLD = str(settings.DATA_DIR / "professional_domain_64_classification.json")
 RUNS_DIR = PROJECT_ROOT / "training" / "runs"
@@ -131,7 +134,7 @@ def main():
         print(f"  {k}: {v}")
     out = args.out or str(RUNS_DIR / f"ac_domain_eval_n{args.n}.json")
     os.makedirs(os.path.dirname(out), exist_ok=True)
-    json.dump({"summary": summary, "records": records}, open(out, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+    json.dump({"summary": summary, "records": records}, safe_open(out, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
     print(f"\n明细：{out}")
 
 

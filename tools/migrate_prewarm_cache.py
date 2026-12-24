@@ -13,6 +13,9 @@ import shutil
 import sys
 from pathlib import Path
 
+from infrastructure.security.safe_io import (  # 2026-12-24 扫描修复：路径遍历
+    resolve_safe_path, safe_open, safe_read_json, safe_write_text)
+
 SOURCES = {
     "technical": "anchors_35cced6a6a1ddd07",
     "application": "anchors_ed15750427b919a0",
@@ -20,7 +23,7 @@ SOURCES = {
 
 
 def main() -> int:
-    root = Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
+    root = resolve_safe_path(sys.argv[1] if len(sys.argv) > 1 else ".")
     slot = root / "rules" / "deep_clustering" / "gold" / "anchor_gold_current.json"
     cache_dir = root / "rag_store" / "deep_clustering_anchor"
     if not slot.is_file():

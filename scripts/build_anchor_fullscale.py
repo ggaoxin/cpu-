@@ -37,6 +37,9 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from scripts.build_anchor_dataset_from_corpus import SEED, STOP_TERMS  # noqa: E402
 
+from infrastructure.security.safe_io import (  # 2026-12-24 扫描修复：路径遍历
+    resolve_safe_path, safe_open, safe_read_json, safe_write_text)
+
 TOPIC_PREFIX = "ZT"
 TRAIN_RATIO = 0.7
 TOP_K = 5
@@ -391,7 +394,7 @@ def main() -> int:
     parser.add_argument("--install", action="store_true")
     args = parser.parse_args()
 
-    rows = load_corpus(Path(args.corpus), args.sample)
+    rows = load_corpus(resolve_safe_path(args.corpus), args.sample)
     vectors = encode_all([r["text"] for r in rows])
 
     from sklearn.cluster import MiniBatchKMeans
@@ -482,7 +485,7 @@ def main() -> int:
         for t in taxonomy:
             handle.write(f"{t['topic_id']},\"{t['topic_name']}\",{t['size']},{t['cohesion']},"
                          f"\"{'/'.join(t['top_terms'][:6])}\"\n")
-    print(f"[8] 产出 → {out_dir}")
+    print(f"[8] 产出 → {out_dir.name}/（目录名，全路径不落日志）")  # 信息泄露修复
 
     if args.install:
         slot = PROJECT_ROOT / "rules" / "deep_clustering" / "gold" / "anchor_gold_current.json"

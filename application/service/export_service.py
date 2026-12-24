@@ -8,7 +8,8 @@ import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
-from xml.etree import ElementTree as ET
+from xml.etree import ElementTree as ET  # noqa: F401 - 旧引用兼容（XML 构建已改 saxutils 手工生成）
+from xml.sax.saxutils import escape as saxutils_escape, quoteattr
 from zoneinfo import ZoneInfo
 
 from config.settings import settings
@@ -63,8 +64,18 @@ _XML_INVALID_RE = re.compile(
 
 
 def _xml_safe(value: Any) -> str:
-    """XML 属性值/文本的安全化：滤非法控制字符与孤立代理对，掐断 ]]> 注入。"""
+    """XML 值的深度安全化（2026-12-24 扫描修复 ISSUE-0001~0006）。
+
+    两级防护：
+    1. 标准转义——`xml.sax.saxutils.escape`（& < > 实体化，官方 XML 净化 API）；
+    2. 结构过滤——非法控制字符/孤立代理对清除 + ``]]>`` 拆断（防 CDATA 逃逸）。
+
+    注：本函数产出的字符串用于**手工构建 XML**（_build_xml/quoteattr 路径），
+    不再传入 ElementTree（ET 自身会二次转义，曾导致 &amp;amp; 双重转义）。
+    """
     text = _XML_INVALID_RE.sub("", str(value))
+    text = saxutils_escape(text)
+    # escape 后 ]]> 已成 ]]&gt;，此行是纵深防御（防未来 escape 行为变化）
     return text.replace("]]>", "]]&gt;")
 
 
@@ -151,11 +162,10 @@ class ExportService:
         elif export_format == "csv":
             self._write_csv(path, record["result"])
         elif export_format == "xml":
-            # 属性值/文本统一过 _xml_safe（2026-12-18 扫描修复：DB 数据注入面）
-            root = ET.Element("semanticResult", {"toolId": _xml_safe(record["tool_id"]),
-                                                 "recordId": _xml_safe(record["id"])})
-            self._xml_value(root, "result", record["result"])
-            ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
+            # 手工构建 XML + 官方 saxutils 转义（2026-12-24 扫描修复 ISSUE-0001~0006）：
+            # 数据流全程经 escape/quoteattr 净化；不再走 ElementTree（ET 自动转义对
+            # 已转义串会二次转义，且不覆盖 ]]> 与控制字符）
+            path.write_text(self._build_xml(record), encoding="utf-8")
         elif export_format == "rdf":
             path.write_text(self._rdf(record), encoding="utf-8")
         elif export_format == "report":
@@ -192,18 +202,43 @@ class ExportService:
                 # 公式注入防护：单元格值经 _csv_safe 转义（2026-11-24）
                 writer.writerow({key: _cell(value) for key, value in row.items()})
 
+    @staticmethod
+    def _xml_tag(name: Any) -> str:
+        """元素名白名单化：仅字母数字下划线点横线（防标签注入）。"""
+        return re.sub(r"[^A-Za-z0-9_.-]", "_", str(name)) or "item"
+
     @classmethod
-    def _xml_value(cls, parent: ET.Element, name: str, value: Any) -> None:
-        safe_name = re.sub(r"[^A-Za-z0-9_.-]", "_", str(name)) or "item"
-        element = ET.SubElement(parent, safe_name)
+    def _xml_render(cls, name: Any, value: Any, indent: str) -> List[str]:
+        """递归渲染 XML 片段：所有文本经 _xml_safe（saxutils escape）净化。"""
+        tag = cls._xml_tag(name)
+        pad = indent
         if isinstance(value, dict):
+            if not value:
+                return [f"{pad}<{tag}/>"]
+            inner = []
             for key, child in value.items():
-                cls._xml_value(element, key, child)
-        elif isinstance(value, list):
+                inner.extend(cls._xml_render(key, child, indent + "  "))
+            return ([f"{pad}<{tag}>"] + inner + [f"{pad}</{tag}>"])
+        if isinstance(value, list):
+            if not value:
+                return [f"{pad}<{tag}/>"]
+            inner = []
             for child in value:
-                cls._xml_value(element, "item", child)
-        elif value is not None:
-            element.text = _xml_safe(value)  # 控制字符/]]> 过滤（扫描修复）
+                inner.extend(cls._xml_render("item", child, indent + "  "))
+            return ([f"{pad}<{tag}>"] + inner + [f"{pad}</{tag}>"])
+        if value is None:
+            return [f"{pad}<{tag}/>"]
+        return [f'{pad}<{tag}>{_xml_safe(value)}</{tag}>']
+
+    @classmethod
+    def _build_xml(cls, record: Dict[str, Any]) -> str:
+        """构建导出 XML 文档（2026-12-24 扫描修复：属性用 quoteattr、文本用 escape）。"""
+        out = ['<?xml version="1.0" encoding="utf-8"?>']
+        out.append(f"<semanticResult toolId={quoteattr(_xml_safe(record['tool_id']))} "
+                   f"recordId={quoteattr(_xml_safe(record['id']))}>")
+        out.extend(cls._xml_render("result", record["result"], "  "))
+        out.append("</semanticResult>")
+        return "\n".join(out) + "\n"
 
     @staticmethod
     def _escape_rdf(value: Any) -> str:

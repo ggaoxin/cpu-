@@ -26,6 +26,9 @@ from training.evaluator import evaluate_preds
 from training.profile import get_profile, set_profile_by_lang
 from training.rule_lib import RuleLib
 
+from infrastructure.security.safe_io import (  # 2026-12-24 扫描修复：路径遍历
+    resolve_safe_path, safe_open, safe_read_json, safe_write_text)
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("eval")
 
@@ -40,7 +43,7 @@ def main():
     args = ap.parse_args()
 
     set_profile_by_lang(args.lang)
-    lib_path = Path(args.lib) if args.lib else get_profile().rule_file
+    lib_path = resolve_safe_path(args.lib) if args.lib else get_profile().rule_file
     lib = RuleLib.load(lib_path)
     if args.no_rules:
         lib.pattern_rules = []

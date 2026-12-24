@@ -67,7 +67,7 @@ if n_text:
     print(f"  类型分类准确度: {n_ok}/{n_text} = {n_ok/n_text:.3f}")
 for (gt, tt), n in confusion.most_common(8):
     print(f"  混淆 {gt}→{tt}: {n}")
-with open(f'/tmp/ner_eval/misses_{TOOL}.jsonl', 'w') as f:
+with safe_open(f'output/ner_eval/misses_{TOOL}.jsonl', 'w') as f:
     for m in misses:
         f.write(json.dumps(m, ensure_ascii=False) + '\n')
 print(f"  misses → /tmp/ner_eval/misses_{TOOL}.jsonl ({len(misses)})")

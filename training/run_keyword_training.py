@@ -1,4 +1,3 @@
-from infrastructure.security.safe_io import safe_read_text, safe_read_json, resolve_safe_path  # 扫描加固(2026-12-18)
 """kw_zh/kw_en 关键词识别训练 + 5 折交叉验证（中英双语）。
 
 训练（仅用训练集，防过拟合）：网格校准特征权重 + 选 few-shot + 写模型文件（与管线解耦）。
@@ -9,6 +8,8 @@ from infrastructure.security.safe_io import safe_read_text, safe_read_json, reso
   python -m training.run_keyword_training --lang en --folds 5
 """
 from __future__ import annotations
+
+from infrastructure.security.safe_io import safe_read_text, safe_read_json, resolve_safe_path  # 扫描加固(2026-12-18)
 
 import argparse
 import json
@@ -237,7 +238,7 @@ def main():
         print(f"  {k}: {v}")
     out = PROJECT_ROOT / "training" / "runs" / f"kw_{LANG}_{folds}fold.json"
     os.makedirs(os.path.dirname(out), exist_ok=True)
-    json.dump({"summary": agg, "folds": results}, open(out, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+    json.dump({"summary": agg, "folds": results}, safe_open(out, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
     print(f"\n明细：{out}")
 
 

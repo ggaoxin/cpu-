@@ -109,7 +109,7 @@ class CLCRetriever:
                 enc = SentenceTransformer(enc_path, device=device)
                 cls._ENCODERS[enc_path] = enc
                 logger.info("encoder 加载共享缓存：%s device=%s dim=%d",
-                            os.path.basename(enc_path), device,
+                            log_path(enc_path), log_safe(device, 20),
                             enc.get_sentence_embedding_dimension())
             return enc
 
@@ -149,8 +149,9 @@ class CLCRetriever:
         self._vectors /= norms
         self._dim = self._vectors.shape[1]
         logger.info("CLC 向量加载：%s shape=%s 编码器=%s",
-                    os.path.basename(large_vec) if self._encoder_name.startswith("bge-large")
-                    else os.path.basename(self._small_vectors),
+                    log_path(large_vec if self._encoder_name.startswith("bge-large")
+                             else self._small_vectors),
+                    log_safe(self._encoder_name, 40),
                     self._vectors.shape, self._encoder_name)
 
         # 3. 编码器（类级共享缓存，避免无 GPU 环境启动报错）
@@ -181,7 +182,8 @@ class CLCRetriever:
                     f"bge-m3 编码器维度 {got} 与向量维度 {self._m3_vectors.shape[1]} 不一致"
                 )
             logger.info("bge-m3 跨语言索引就绪：shape=%s dim=%d（来源 %s）",
-                        self._m3_vectors.shape, self._m3_vectors.shape[1], self._m3_dir)
+                        self._m3_vectors.shape, self._m3_vectors.shape[1],
+                        log_path(self._m3_dir))
             self._m3_loaded = True
 
     # ------------------------------------------------------------------ #
@@ -193,7 +195,10 @@ class CLCRetriever:
         异步建索引把 ``clc_meta_full.json`` / ``clc_index_large`` / ``clc_index_m3``
         建在 ``{parent}/{digest16}/`` 下。
         """
-        p = Path(storage_uri)
+        # 2026-12-24 扫描修复（路径遍历）：storage_uri 来自资源注册表，
+        # 推导索引目录前先经白名单规范化（资源落盘于项目 runtime/ 下）
+        from infrastructure.security.safe_io import resolve_safe_path
+        p = resolve_safe_path(storage_uri)
         digest = p.name.split("_", 1)[0] if "_" in p.name else p.stem
         return p.parent / digest
 

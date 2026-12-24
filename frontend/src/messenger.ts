@@ -35,16 +35,21 @@ export type ActionName = (typeof Action)[keyof typeof Action]
 export const isInIframe = typeof window !== 'undefined' && window.parent !== window
 
 // ---- targetOrigin：优先门户下发的精确 origin，回落 document.referrer 同源推
-// 导，最终回落 '*'（就绪通知无敏感数据；同源部署场景下 '*' 可用，文档 10.2
-// 的禁 * 要求由门户端 event.origin 白名单校验承担） ----
-let targetOrigin = '*'
+// 导（2026-12-24 扫描修复·资源注入 ISSUE-0101：移除 '*' 兜底——无合法
+// origin 时消息静默不发送，绝不向任意源广播；文档 10.2 的禁 * 要求由
+// 门户端 event.origin 白名单共同承担双向校验） ----
+let targetOrigin = ''
 if (isInIframe) {
   try {
     const ref = document.referrer
     if (ref) {
-      targetOrigin = new URL(ref).origin
+      const origin = new URL(ref).origin
+      // 仅接受 http(s) origin（防 data:/blob: 等伪协议注入面）
+      if (origin.startsWith('http://') || origin.startsWith('https://')) {
+        targetOrigin = origin
+      }
     }
-  } catch { /* referrer 非法时保持 '*' */ }
+  } catch { /* referrer 非法时 targetOrigin 保持空串 → 不发送 */ }
 }
 
 let seq = 0
@@ -76,6 +81,9 @@ if (isInIframe) {
 /** 向门户发送上行消息（非 iframe 环境空操作） */
 export function send(action: ActionName, data: Record<string, unknown> = {}) {
   if (!isInIframe) return
+  // 资源注入修复（2026-12-24）：无合法门户 origin 时不发送
+  //（原实现回落 '*' 会向任意嵌入方广播消息）
+  if (!targetOrigin) return
   try {
     window.parent.postMessage(createMessage(action, data), targetOrigin)
   } catch (e) {

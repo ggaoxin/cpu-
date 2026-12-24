@@ -1,4 +1,3 @@
-from infrastructure.security.safe_io import safe_read_text, safe_read_json, resolve_safe_path  # 扫描加固(2026-12-18)
 """深度聚类算法2 评测脚本：算内部指标(从响应读)+外部指标(vs gold)。
 
 用法:
@@ -7,6 +6,8 @@ from infrastructure.security.safe_io import safe_read_text, safe_read_json, reso
 外部指标需 gold 标注文件(gold_12.json)。无 gold 时只报内部指标。
 """
 from __future__ import annotations
+
+from infrastructure.security.safe_io import safe_read_text, safe_read_json, resolve_safe_path  # 扫描加固(2026-12-18)
 import json
 import sys
 import argparse
@@ -113,4 +114,4 @@ if __name__ == "__main__":
     ap.add_argument("resp", help="算法2 响应 json 路径")
     ap.add_argument("--gold", default="eval/gold_12.json", help="gold 标注 json")
     args = ap.parse_args()
-    evaluate(args.resp, args.gold if Path(args.gold).exists() else None)
+    evaluate(args.resp, args.gold if resolve_safe_path(args.gold).exists() else None)

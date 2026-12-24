@@ -36,6 +36,9 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from scripts.verify_anchor_resource import leave_one_out  # noqa: E402
 
+from infrastructure.security.safe_io import (  # 2026-12-24 扫描修复：路径遍历
+    resolve_safe_path, safe_open, safe_read_json, safe_write_text)
+
 SEED = 42
 TOPIC_PREFIX = "ZT"  # 自建类目编号前缀，与内置 T/A 编号隔离
 WEAK_MIN_SIZE = 8
@@ -341,7 +344,7 @@ def main() -> int:
     parser.add_argument("--install", action="store_true", help="装入内置槽位并预写缓存")
     args = parser.parse_args()
 
-    rows = load_corpus(Path(args.corpus), args.sample)
+    rows = load_corpus(resolve_safe_path(args.corpus), args.sample)
     vectors = encode_corpus(rows)
     best_k, _ = choose_k(vectors, args.k_min, args.k_max)
     from sklearn.cluster import MiniBatchKMeans

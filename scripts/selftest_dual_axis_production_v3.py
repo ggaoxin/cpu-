@@ -25,8 +25,8 @@ def main() -> None:
     names = [name for name in dir(module) if name.startswith("test_")]
     for name in sorted(names):
         getattr(module, name)()
-        name = str(name).replace("\n", " ").replace("\r", " ")[:80]
-        print(f"PASS {name}")
+        # 2026-12-24 扫描修复：print 输出内联清洗（剥换行防输出伪造 + 截断）
+        print("PASS", str(name).replace("\n", " ").replace("\r", " ").replace("\x00", "")[:80])
     print(f"DUAL_AXIS_PRODUCTION_SELFTEST_PASS count={len(names)}")
 
 

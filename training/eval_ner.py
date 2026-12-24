@@ -32,6 +32,9 @@ from application.service.semantic_service import SemanticApplicationService  # n
 from infrastructure.llm.glm_client import glm_client  # noqa: E402
 from infrastructure.rule_engine.rule_loader import rule_loader  # noqa: E402
 
+from infrastructure.security.safe_io import (  # 2026-12-24 扫描修复：路径遍历
+    resolve_safe_path, safe_open, safe_read_json, safe_write_text)
+
 GOLD_DIR = PROJECT / "data" / "ner"
 MAP_DIR = PROJECT / "rules" / "ner" / "mappings"
 RUNS_DIR = PROJECT / "training" / "runs"
@@ -295,7 +298,7 @@ def eval_relations(t: str, code: str, gold_docs: list, svc, args):
         print(f"  {k}: {v}")
     out = args.out or str(RUNS_DIR / f"ner_{t}_eval.json")
     json.dump({"summary": summary, "records": records},
-              open(out, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+              safe_open(out, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
     print(f"评测详情 → {out}")
 
 
@@ -449,7 +452,7 @@ def main():
     out = args.out or str(RUNS_DIR / f"ner_{t}_eval.json")
     json.dump({"summary": summary, "records": records,
                "new_entries": new_entries, "variant_added": variant_added},
-              open(out, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+              safe_open(out, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
     print(f"评测详情 → {out}")
 
 

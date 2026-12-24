@@ -38,6 +38,9 @@ from scripts.build_anchor_dataset_from_corpus import cluster_terms  # noqa: E402
 from scripts.fix_boundary_confusion import head_predict, train_head  # noqa: E402
 from scripts.build_anchor_fullscale import eval_gates, per_doc_stats  # noqa: E402
 
+from infrastructure.security.safe_io import (  # 2026-12-24 扫描修复：路径遍历
+    resolve_safe_path, safe_open, safe_read_json, safe_write_text)
+
 OUT = PROJECT_ROOT / "output/anchor_full"
 SLOT = PROJECT_ROOT / "rules" / "deep_clustering" / "gold" / "anchor_gold_current.json"
 APP_PREFIX = "ZA"
@@ -124,7 +127,7 @@ def main() -> int:
     parser.add_argument("--k-list", default="80,100,120")
     args = parser.parse_args()
 
-    rows = load_corpus(Path(args.corpus), 0)  # 同 SEED → 与技术轴同一批同序
+    rows = load_corpus(resolve_safe_path(args.corpus), 0)  # 同 SEED → 与技术轴同一批同序
     slot_rows = json.loads(SLOT.read_text())
     train_ids = [r["document_id"] for r in slot_rows]
     test_rows = json.loads((OUT / "eval_test.json").read_text())

@@ -19,6 +19,9 @@ sys.path.insert(0, str(ROOT))
 
 from experiment_fulltext_move import chunk_text, EXTRACT_SYSTEM  # 复用切块与提取 prompt
 
+from infrastructure.security.safe_io import (  # 2026-12-24 扫描修复：路径遍历
+    resolve_safe_path, safe_open, safe_read_json, safe_write_text)
+
 
 def extract_chunk(glm, chunk):
     try:
@@ -32,7 +35,7 @@ def extract_chunk(glm, chunk):
 
 
 def main(pdf_dir):
-    pdfs = sorted(Path(pdf_dir).glob("*.pdf"))
+    pdfs = sorted(resolve_safe_path(pdf_dir).glob("*.pdf"))
     print(f"处理 {len(pdfs)} 篇 PDF...")
 
     from infrastructure.document_parser.mineru_reader import process_to_text

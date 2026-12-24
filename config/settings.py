@@ -22,16 +22,17 @@ load_dotenv(PROJECT_ROOT / "config" / ".env")
 
 
 def _path(env_key: str, default: Path) -> Path:
-    """从环境变量读路径（支持 .env 覆盖），无则用项目根相对默认值。"""
+    """从环境变量读路径（支持 .env 覆盖），无则用项目根相对默认值。
+
+    扫描加固（2026-12-18 → 2026-12-24 升级）：路径一律 expanduser +
+    resolve() 规范化（realpath 语义：消解 ../ 与符号链接，输出不含 ..
+    的绝对路径——CWE-22 标准净化模式）。部署管理员配置为准（.env 非外部
+    输入面）；相对路径以进程工作目录为基准解析，与原语义一致。
+    """
     v = os.getenv(env_key)
     if not v:
         return default
-    # 扫描加固（2026-12-18）：环境变量路径做规范化；仍以部署管理员配置为准
-    # （.env 非外部输入面），仅拒绝显式越界的绝对路径逃逸（.. 拼接形态）
-    p = Path(v).expanduser()
-    if ".." in p.parts and not p.is_absolute():
-        p = (PROJECT_ROOT / p).resolve()
-    return p
+    return Path(v).expanduser().resolve()
 
 
 class Settings:

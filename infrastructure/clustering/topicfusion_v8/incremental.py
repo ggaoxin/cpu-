@@ -30,7 +30,9 @@ def _keywords(value: Any) -> list[str]:
 
 
 def _candidate_rows(path: str | Path) -> pd.DataFrame:
-    p = Path(path)
+    # 2026-12-24 扫描修复（路径遍历）：统一白名单校验后再读
+    from infrastructure.security.safe_io import resolve_safe_path
+    p = resolve_safe_path(path)
     if p.suffix.lower() == ".jsonl":
         records = [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
         return pd.DataFrame(records)

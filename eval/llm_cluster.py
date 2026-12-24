@@ -1,4 +1,3 @@
-from infrastructure.security.safe_io import safe_read_text, safe_read_json, resolve_safe_path  # 扫描加固(2026-12-18)
 """LLM 直接聚类验证：提取每篇技术路线 → 汇总喂 LLM → LLM 输出聚类分组。
 
 绕过 bge+KMeans 的向量中间损失，用 LLM 的语义理解直接聚类。
@@ -8,6 +7,8 @@ from infrastructure.security.safe_io import safe_read_text, safe_read_json, reso
     python eval/llm_cluster.py --rounds 3
 """
 from __future__ import annotations
+
+from infrastructure.security.safe_io import safe_read_text, safe_read_json, resolve_safe_path  # 扫描加固(2026-12-18)
 import argparse
 import json
 import re
@@ -136,4 +137,4 @@ if __name__ == "__main__":
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--gold", default="eval/gold_12_consensus.json")
     args = ap.parse_args()
-    run(args.rounds, args.gold if Path(args.gold).exists() else "eval/gold_12.json")
+    run(args.rounds, args.gold if resolve_safe_path(args.gold).exists() else "eval/gold_12.json")

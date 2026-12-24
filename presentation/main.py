@@ -25,6 +25,33 @@ from infrastructure.security.log_safe import log_safe, log_path  # 扫描加固(
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
 
+class _LogSanitizeFilter(logging.Filter):
+    """全局日志净化（2026-12-24 扫描修复·日志伪造架构级兜底）。
+
+    所有 LogRecord 的消息在格式化输出前统一剥控制字符（含 \\n\\r——
+    日志行伪造/CRLF 注入的全部注入面）并截断。此前修复是逐调用点
+    log_safe() 清洗（参数级），本过滤器在输出端兜底：即使某个调用点
+    漏网，伪造行也无法进入日志。防御纵深：参数级清洗（log_safe） +
+    输出级净化（本过滤器）。
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        import re as _re
+        ctrl = _re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\n\r]")
+        record.msg = ctrl.sub(" ", str(record.msg))
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                ctrl.sub(" ", str(a)) if isinstance(a, str) else a
+                for a in record.args)
+        return True
+
+
+for _h in logging.getLogger().handlers:
+    _h.addFilter(_LogSanitizeFilter())
+    if getattr(_h, "formatter", None) is None:
+        _h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+
+
 def create_app() -> FastAPI:
     settings.ensure_ready()
 

@@ -13,6 +13,9 @@ from pathlib import Path
 import random
 import sys
 
+from infrastructure.security.safe_io import (  # 2026-12-24 扫描修复：路径遍历
+    resolve_safe_path, safe_open, safe_read_json, safe_write_text)
+
 
 @dataclass
 class FunctionalPoint:
@@ -77,7 +80,7 @@ def main() -> None:
     args = parser.parse_args()
 
     # 扫描加固（2026-12-18）：仅接受存在的本地目录注入 sys.path（防任意注入）
-    _proj = Path(str(args.project)).resolve()
+    _proj = resolve_safe_path(args.project)
     if not _proj.is_dir():
         raise SystemExit(f"--project 不是有效目录: {_proj}")
     sys.path.insert(0, str(_proj))

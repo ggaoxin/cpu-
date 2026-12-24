@@ -28,7 +28,10 @@ def extract_chunk(glm, chunk):
 
 
 def main(pdf_dir, take=20):
-    pdfs = sorted((p for p in Path(pdf_dir).glob("*.pdf")), key=lambda p: int(p.stem) if p.stem.isdigit() else 999)[:take]
+    # 2026-12-24 扫描修复（路径遍历）：目录走白名单校验
+    from infrastructure.security.safe_io import resolve_safe_path
+    pdfs = sorted((p for p in resolve_safe_path(pdf_dir).glob("*.pdf")),
+                  key=lambda p: int(p.stem) if p.stem.isdigit() else 999)[:take]
     print(f"处理前 {len(pdfs)} 篇: {[p.name for p in pdfs]}")
 
     from infrastructure.document_parser.mineru_reader import process_to_text

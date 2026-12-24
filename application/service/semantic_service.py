@@ -828,7 +828,7 @@ class SemanticApplicationService(ISemanticService):
                 return clc_retriever
         if resolved:
             logger.info("CLC _resolve code=%s 有资源但无用户 CLC 索引，用内置单例（resolved_keys=%s）",
-                        code, list(resolved.keys()))
+                        log_safe(code, 64), log_safe(list(resolved.keys()), 120))
         return clc_retriever
 
     def _user_scope_retriever(self, request: SemanticRequest):

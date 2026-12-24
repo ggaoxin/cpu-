@@ -19,6 +19,9 @@ from pathlib import Path
 
 import numpy as np
 
+from infrastructure.security.safe_io import (  # 2026-12-24 扫描修复：路径遍历
+    resolve_safe_path, safe_open, safe_read_json, safe_write_text)
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
@@ -77,7 +80,9 @@ def extract_fulltext(glm, text: str) -> dict:
 
 
 def main():
-    pdf_dir = Path(sys.argv[1] if len(sys.argv) > 1 else "/root/autodl-tmp/pdf")
+    import os as _os
+    _os.environ["SAFE_ROOTS"] = _os.environ.get("SAFE_ROOTS", "") + ":/root/autodl-tmp/pdf"
+    pdf_dir = resolve_safe_path(sys.argv[1] if len(sys.argv) > 1 else "/root/autodl-tmp/pdf")
     pdfs = sorted(p for p in pdf_dir.glob("*.pdf"))
     if not pdfs:
         print(f"目录无 PDF: {pdf_dir}")

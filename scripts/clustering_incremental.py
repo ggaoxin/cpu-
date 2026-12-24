@@ -21,6 +21,9 @@ from config.settings import settings
 from infrastructure.clustering.topicfusion_v8.incremental import propose_incremental_topics
 from infrastructure.clustering.topic_review import review_proposal
 
+from infrastructure.security.safe_io import (  # 2026-12-24 扫描修复：路径遍历
+    resolve_safe_path, safe_open, safe_read_json, safe_write_text)
+
 ROOT = settings.RULES_DIR / "deep_clustering"
 
 
@@ -47,7 +50,7 @@ def main() -> None:
     ap.add_argument("--min-support", type=int, default=12, help="最小支持数（默认12）")
     args = ap.parse_args()
 
-    output = Path(args.output) if args.output else ROOT / "candidate_pool" / "reviewed_proposals.json"
+    output = resolve_safe_path(args.output) if args.output else ROOT / "candidate_pool" / "reviewed_proposals.json"
 
     # 1. 提案
     proposal_file = ROOT / "candidate_pool" / "proposed_topic_updates.json"

@@ -1,4 +1,3 @@
-from infrastructure.security.safe_io import safe_read_text, safe_read_json, resolve_safe_path  # 扫描加固(2026-12-18)
 """中文科技文献分类（ac_zh）基线评测。
 
 对 50 篇留出集跑 RAG→LLM→校验 管线，统计：
@@ -14,6 +13,8 @@ from infrastructure.security.safe_io import safe_read_text, safe_read_json, reso
   python -m training.eval_classification --n 10 --out runs/ac_zh_eval.json
 """
 from __future__ import annotations
+
+from infrastructure.security.safe_io import safe_read_text, safe_read_json, resolve_safe_path  # 扫描加固(2026-12-18)
 
 import argparse
 import json
@@ -85,7 +86,7 @@ def same_branch(a: str, b: str) -> bool:
 
 def evaluate(n: int, top_k: int, out_path: str | None, code: str = "ac_zh",
              papers_file: str = PAPERS, gold_file: str = GOLD):
-    papers = json.load(open(papers_file, encoding="utf-8"))[:n]
+    papers = safe_read_json(papers_file)[:n]
     gold = safe_read_json(gold_file)[:n]
 
     svc = SemanticApplicationService(glm_client, rule_loader)
@@ -195,7 +196,7 @@ def evaluate(n: int, top_k: int, out_path: str | None, code: str = "ac_zh",
     if out_path:
         os.makedirs(os.path.dirname(out_path), exist_ok=True)
         json.dump({"summary": summary, "records": records},
-                  open(out_path, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+                  safe_open(out_path, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
         print(f"\n明细已保存：{out_path}")
     return summary
 

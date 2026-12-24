@@ -11,6 +11,9 @@ function backendApiKey(): string {
     const envPath = path.resolve(__dirname, '../config/.env')
     // 扫描加固（2026-12-18）：.env 缺失/不可读时显式空串返回（构建永不因它中断）
     if (!fs.existsSync(envPath)) return ''
+    // 扫描加固（2026-12-24 拒绝服务）：构建期读 .env 前限长（1MB 上限，
+    // 异常超大文件直接视为无效配置返回空串，构建不中断也不被撑爆）
+    if (fs.statSync(envPath).size > 1024 * 1024) return ''
     const envText = fs.readFileSync(envPath, 'utf-8')
     const enabled = /^API_AUTH_ENABLED=(.+)$/m.exec(envText)?.[1]?.trim().toLowerCase() === 'true'
     const keys = /^API_KEYS=(.+)$/m.exec(envText)?.[1]?.split(',').map(s => s.trim()).filter(Boolean) || []

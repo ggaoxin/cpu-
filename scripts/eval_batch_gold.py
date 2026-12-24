@@ -24,6 +24,9 @@ sys.path.insert(0, str(ROOT))
 from sklearn.cluster import KMeans
 from sklearn.metrics import adjusted_rand_score, normalized_mutual_info_score, silhouette_score
 
+from infrastructure.security.safe_io import (  # 2026-12-24 扫描修复：路径遍历
+    resolve_safe_path, safe_open, safe_read_json, safe_write_text)
+
 BATCH_GOLD_SYSTEM = (
     "你是科技文献主题判定专家。给定一批文献的描述片段，判断这批文献一共讲了哪几件事"
     "（每件事是一个具体的研究主题，如'YOLO目标检测''糖尿病基因筛选'——不是大学科），"
@@ -156,7 +159,7 @@ def main():
                       f"场景批 v2={np.mean([r['v2_auto']['ari'] for r in done_s]):.3f} "
                       f"混合={np.mean([r['mixed_auto']['ari'] for r in done_s]):.3f}", flush=True)
 
-    Path(args.out).write_text(json.dumps(results, ensure_ascii=False, indent=1), encoding="utf-8")
+    safe_write_text(args.out, json.dumps(results, ensure_ascii=False, indent=1))
     print("\n========== 批次级 gold（讲一件事口径）==========")
     for kind, label in [("method", "方法轴批"), ("scene", "场景轴批")]:
         rows_k = [r for r in results if r["kind"] == kind]

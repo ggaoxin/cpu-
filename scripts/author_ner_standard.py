@@ -18,6 +18,9 @@ import re
 from pathlib import Path
 from config.settings import settings
 
+from infrastructure.security.safe_io import (  # 2026-12-24 扫描修复：路径遍历
+    resolve_safe_path, safe_open, safe_read_json, safe_write_text)
+
 PROJECT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT / "data" / "ner"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -161,7 +164,7 @@ def main():
     args = ap.parse_args()
     out = build(args.type)
     path = DATA_DIR / f"{args.type}_gold.json"
-    json.dump(out, open(path, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+    json.dump(out, safe_open(path, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
     if args.type == "ner_relation":
         ne = sum(len(d["entities"]) for d in out)
         nr = sum(len(d["relations"]) for d in out)
