@@ -672,7 +672,12 @@ def execute_cluster_labeling(
             "labels": labels,
             "cluster_count": len(labels),
             "generated_label_count": len(labels),
-            "parameters": {"label_length_limit": 12, "language_type": _lang_direct,
+            # 回显真实用户参数（2026-12-25 用户反馈修复：选历史聚类任务生成时
+            # 页面设 48、响应/报告却显示 12——直采路径此前硬编码 12，与
+            # language_type 同期修复遗留；直采采用人工评审过的 v3 综述粒度
+            # 簇名、不按长度裁剪，但参数面板必须如实回显已收到的用户值）
+            "parameters": {"label_length_limit": _integer(params, "label_length_limit", 12),
+                            "language_type": _lang_direct,
                             "mode": "move_aligned_direct", "threshold_mode": _thr_mode,
                             # auto 模式不回填数值（2026-11-04：前端弹窗差异阈值
                             # 显示 0.75 误导——参数面板与优化结果同口径）
