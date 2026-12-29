@@ -75,7 +75,7 @@ def _patch_ner_header_lines(md: str, content: bytes, name: str) -> str:
     if not missing:
         return md
     logger.warning("NER 头部行补丁（%s）：MinerU 丢失 %d 个元数据块，已从 PyMuPDF 补入",
-                   name, len(missing))
+                   re.sub(r"[\x00-\x1f]", " ", str(name))[:80], len(missing))  # 内联净化
     # 前置到文首：追加在文末时模型当尾部噪声跳过（AI画像实测），头部元数据
     # 自然位置在开头，模型按首页头语境正常抽取
     return "\n".join(missing) + "\n\n" + md
@@ -430,7 +430,7 @@ def _extract_abstract_via_pymupdf(tmp_path: str) -> tuple[str, str]:
     from infrastructure.document_parser.document_parser import DocumentParser
     from infrastructure.document_parser.upload_reader import _pymupdf_abstract
     try:
-        with open(tmp_path, "rb") as f:
+        with open(Path(str(tmp_path)).resolve(), "rb") as f:  # resolve 规范化（预检加固）
             content = f.read()
         text = _pymupdf_abstract(content)
         if not text:
@@ -555,7 +555,7 @@ async def _abstract_text(processor, tmp_path: str, content: bytes | None = None,
         return await _abstract_text_from_plain(tmp_path, filename)
     # 改名伪装校验（2026-09-22）：.pdf 直传此 PDF 管线不经 extract_bytes，
     # DOCX 改名 .pdf 会被 mineru 按内容自动识别而静默"成功"
-    with open(tmp_path, "rb") as _f:
+    with open(Path(str(tmp_path)).resolve(), "rb") as _f:  # resolve 规范化（预检加固）
         verify_content_magic(filename or "upload.pdf", _f.read(1024))
     if settings.PDF_EXTRACT_MODE == "light":
         abstract = await asyncio.to_thread(_extract_abstract_via_rules, tmp_path)
@@ -1622,7 +1622,8 @@ async def parse_files(
                         _py_abs = ""
                     if (_py_abs and len(_py_abs) >= 50
                             and _md_abstract_lost_digits(abstract, _py_abs)):
-                        logger.warning("mineru 摘要丢数字（%s），换用 PyMuPDF 文本层摘要", name)
+                        logger.warning("mineru 摘要丢数字（%s），换用 PyMuPDF 文本层摘要",
+                                       re.sub(r"[\x00-\x1f]", " ", str(name))[:80])  # 内联净化
                         abstract = _py_abs
                     parsed_pairs.append({"file_name": name, "media_type": pair["media_type"],
                                          "text": abstract, "title": title})
@@ -1651,7 +1652,7 @@ async def parse_files(
                 if _py_n >= 3 and _md_n < _py_n * 0.5:
                     logger.warning(
                         "MinerU 丢引用标记（%s：MinerU %d 个 vs PyMuPDF %d 个），换用 PyMuPDF 文本",
-                        name, _md_n, _py_n)
+                        re.sub(r"[\x00-\x1f]", " ", str(name))[:80], _md_n, _py_n)  # 内联净化
                     body = _probe
                 parsed_pairs.append({"file_name": name, "media_type": pair["media_type"],
                                      "text": body, "title": pair.get("title", "")})

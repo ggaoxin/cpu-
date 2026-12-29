@@ -185,7 +185,7 @@ def submit_build(resource_row: Dict[str, Any], repository=None) -> Optional[str]
     record_count = int(resource_row.get("record_count") or 0)
     if record_count <= settings.CLC_BUILD_MIN_RECORDS:
         logger.info("CLC 资源 %s 条数 %d ≤ %d，不建库（走 few-shot/范围块）",
-                    log_safe(resource_row.get("id"), 64), record_count, settings.CLC_BUILD_MIN_RECORDS)
+                    re.sub(r"[\x00-\x1f]", " ", str(resource_row.get("id")))[:64], record_count, settings.CLC_BUILD_MIN_RECORDS)
         return None
     # 索引已存在（同内容指纹目录 large+m3 两个 manifest 都在）→ 跳过重建
     # （2026-09-14；2026-09-19 补 m3：en 分类跨语言检索必需，只查 large 会在
@@ -204,7 +204,7 @@ def submit_build(resource_row: Dict[str, Any], repository=None) -> Optional[str]
     # 读到半写文件而报错。同 storage_uri 已有 queued/running 任务时不再排队重建。
     _pending = _pending_task_for(storage_uri, str(resource_row.get("workspace_id") or ""))
     if _pending is not None:
-        logger.info("CLC 索引构建任务已在队列/执行中（%s），跳过重复建库", log_safe(_pending.get("id"), 64))
+        logger.info("CLC 索引构建任务已在队列/执行中（%s），跳过重复建库", re.sub(r"[\x00-\x1f]", " ", str(_pending.get("id")))[:64])
         return None
     task_id = f"tsk_clcidx_{uuid.uuid4().hex[:12]}"
     task = AnalysisTask(
@@ -224,7 +224,7 @@ def submit_build(resource_row: Dict[str, Any], repository=None) -> Optional[str]
         return None
     _BUILD_EXECUTOR.submit(_build, task_id, storage_uri, resource_row.get("id"), repository)
     logger.info("CLC 建索引任务已提交：%s 资源=%s storage_uri=%s",
-                re.sub(r"[\x00-\x1f]", " ", str(task_id))[:64], log_safe(resource_row.get("id"), 64), re.sub(r"[\x00-\x1f]", " ", os.path.basename(str(storage_uri)))[:200])
+                re.sub(r"[\x00-\x1f]", " ", str(task_id))[:64], re.sub(r"[\x00-\x1f]", " ", str(resource_row.get("id")))[:64], re.sub(r"[\x00-\x1f]", " ", os.path.basename(str(storage_uri)))[:200])
     return task_id
 
 

@@ -7211,7 +7211,7 @@ class SemanticApplicationService(ISemanticService):
         if _trunc_n:
             # 截断自愈有损上报（2026-11-30 用户定稿）：有块输出被截断后语法修复，
             # 尾部定义条目可能已丢失——结果标"可能不完整"，可观测可追溯
-            logger.warning("概念定义 GLM 输出截断修复 %d 块，结果可能不完整", _trunc_n)
+            logger.warning("概念定义 GLM 输出截断修复 %d 块，结果可能不完整", int(_trunc_n))  # 数值参数显式强转（核验口径）
             result.evidence = [{"warning": f"GLM 输出截断修复 {_trunc_n} 块，结果可能不完整（尾部条目可能丢失）"}]
         result.raw = json.dumps({"n_definitions": _n_defs,
                                  "domain_label": domain_label, "output_format": output_format,
