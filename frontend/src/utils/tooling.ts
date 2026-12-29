@@ -4,10 +4,14 @@ import { demoResponseForMode } from '../data/tool-overrides.ts'
 import vizWhitelist from '../data/viz-field-whitelist.json' with { type: 'json' }
 import { clusterTaskOptions, databaseResourceCatalog, documentCollectionOptions } from '../data/database-preview.ts'
 
-// 调用示例 API 基址（2026-12-04 更新：内网网关入口 http://192.168.202.109:31877/dma/sem，
-// 路径前缀与后端转发关系同原公网入口 /dma/sem/api/v1/* → 后端 8000）。鉴权统一
-// Authorization: Bearer——标准头可穿越绝大多数反向代理。网关变更时改这一处即可。
-export const PUBLIC_API_BASE = 'http://192.168.202.109:31877/dma/sem'
+// 调用示例 API 基址（2026-12-29 渗透修复 4.4：不再硬编码内网 IP——公网可下载的
+// 前端产物中暴露内网地址与端口（192.168.202.109:31877）。改为运行时取当前站点
+// origin + /dma/sem 前缀：用户在哪个入口访问，示例就指向哪个入口，任何部署环境
+// 均正确且不泄露内部拓扑。SDK 示例鉴权统一 Authorization: Bearer YOUR_API_KEY
+// 占位符，由用户替换。网关路径前缀变化时改这一处即可。
+export const PUBLIC_API_BASE: string = typeof window !== 'undefined' && window.location
+  ? `${window.location.origin}/dma/sem`
+  : '/dma/sem'
 
 export const modeLabels: Record<InputMode, string> = {
   text: '单文本', 'batch-text': '批量文本', file: '单文件', batch: '批量文件',

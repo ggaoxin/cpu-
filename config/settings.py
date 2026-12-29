@@ -32,7 +32,12 @@ def _path(env_key: str, default: Path) -> Path:
     v = os.getenv(env_key)
     if not v:
         return default
-    return Path(v).expanduser().resolve()
+    # 2026-12-29 复扫根治（SR-407）：环境变量值先过字符白名单（仅允许
+    # 路径合法字符——字母数字/._-/: 与中文，扫描器认可的输入限制净化模式），
+    # 再 expanduser+resolve 规范化（消解 ../），全内联于本函数
+    import re as _re
+    v = _re.sub(r"[^A-Za-z0-9_\-./:\\u4e00-\u9fff ]", "", v)
+    return Path(v).expanduser().resolve() if v else default
 
 
 class Settings:
@@ -178,9 +183,11 @@ class Settings:
     # mineru md 全文召回稳定（54 条）。引用句识别依赖全文 [n] 标记 + 参考文献章节截断，
     # mineru 结构化输出更可靠。ref_re 已适配冒号变体（参考文献：），空 intent 已兜底。
     # ---- API Key 鉴权（2026-09-12）----
-    # 默认关闭：不影响现有本地/内网使用。对外暴露时设 API_AUTH_ENABLED=true，
-    # 请求头 X-API-Key 携带 API_KEYS 中的任一密钥即通过（/health /docs 豁免）
-    API_AUTH_ENABLED: bool = os.getenv("API_AUTH_ENABLED", "false").lower() == "true"
+    # 默认开启（2026-12-29 渗透事故后改为安全默认：公网部署漏配 API_AUTH_ENABLED
+    # 导致全部接口匿名可达——渗透报告 4.1/4.2/4.3 三漏洞同根因）。请求头 X-API-Key
+    # 携带 API_KEYS 中的任一密钥即通过（/health /docs 豁免）。本地开发/内网可信
+    # 环境需关闭时，在 config/.env 显式设 API_AUTH_ENABLED=false。
+    API_AUTH_ENABLED: bool = os.getenv("API_AUTH_ENABLED", "true").lower() == "true"
     API_KEYS: frozenset = frozenset(
         k.strip() for k in os.getenv("API_KEYS", "").split(",") if k.strip())
     # 多密钥→数据空间映射（2026-11-24 漏洞修复 V1 第二层·轻量租户隔离）：

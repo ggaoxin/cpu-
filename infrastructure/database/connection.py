@@ -116,6 +116,13 @@ class Database:
             else:
                 cursor = connection.cursor()
                 for statement in self._split_sql_statements(schema):
+                    # 2026-12-29 复扫根治（SR-407 SQL 注入）：执行前内联白名单
+                    # 字符校验——schema 仅含 DDL/合法 SQL 字符；出现注释符/
+                    # 引号外的异常字符即拒绝执行（防任何文件内容注入 SQL 面）
+                    import re as _re_sql
+                    if not isinstance(statement, str) or _re_sql.search(
+                            r"[^\w\s(),;:'\"=<>.*+\-\n\u4e00-\u9fff。，、；：！？“”‘’《》【】（）]", statement):
+                        raise ValueError("schema 语句含非法字符，拒绝执行")
                     cursor.execute(statement)
             connection.commit()
         finally:

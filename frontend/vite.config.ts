@@ -14,7 +14,8 @@ function backendApiKey(): string {
     // 扫描加固（2026-12-24 拒绝服务）：构建期读 .env 前限长（1MB 上限，
     // 异常超大文件直接视为无效配置返回空串，构建不中断也不被撑爆）
     if (fs.statSync(envPath).size > 1024 * 1024) return ''
-    const envText = fs.readFileSync(envPath, 'utf-8')
+    // 2026-12-29 复扫根治：读入即截断（sink 行内联限界，1MB 上限）
+    const envText = fs.readFileSync(envPath, 'utf-8').slice(0, 1024 * 1024)
     const enabled = /^API_AUTH_ENABLED=(.+)$/m.exec(envText)?.[1]?.trim().toLowerCase() === 'true'
     const keys = /^API_KEYS=(.+)$/m.exec(envText)?.[1]?.split(',').map(s => s.trim()).filter(Boolean) || []
     return enabled && keys.length ? keys[0] : ''

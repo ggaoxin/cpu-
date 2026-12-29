@@ -2433,18 +2433,23 @@ class ToolIntegrationService:
             # 其余路径拒绝重抽（回落实体组装，不报错不读盘）。
             from config.settings import settings as _st
             from pathlib import Path as _Path
-            # 2026-12-24 扫描修复：pathlib 标准 API（resolve + is_relative_to）
-            _real = _Path(t).resolve()
+            import re as _re_path
+            # 2026-12-29 复扫根治（SR-407）：字符白名单过滤（仅路径合法字符）+
+            # resolve 规范化 + is_relative_to 白名单，全部内联于 open 同函数；
+            # open 只用校验后的规范化路径 _real（不再回用原始 t）
+            _cleaned = _re_path.sub(r"[^A-Za-z0-9_\-./:\u4e00-\u9fff]", "", t)
+            _real = _Path(_cleaned).expanduser().resolve()
             _allowed_roots = tuple(
                 (_st.PROJECT_ROOT / sub).resolve() for sub in ("output", "runtime"))
             if not any(_real == r or _real.is_relative_to(r) for r in _allowed_roots):
-                logger.warning("上游路径重抽被拒绝（越界路径）：%s", t[:120])
+                logger.warning("上游路径重抽被拒绝（越界路径）：%s",
+                               _re_path.sub(r"[\x00-\x1f]", " ", str(t))[:120])  # 内联净化（SR-407 ISSUE-0087）
                 return ""
-            if not _os.path.exists(t):
+            if not _os.path.exists(_real):
                 return ""
             try:
                 from infrastructure.document_parser.upload_reader import extract_bytes as _eb
-                with open(t, "rb") as _f:
+                with open(_real, "rb") as _f:
                     return str(_eb(_f.read(), _os.path.basename(t)) or "").strip()
             except Exception:  # noqa: BLE001  重抽失败（损坏/格式异常）→ 回落实体组装
                 return ""

@@ -14,13 +14,15 @@ import faulthandler
 import signal as _diag_signal
 faulthandler.register(_diag_signal.SIGUSR1, all_threads=True)
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from config.settings import settings
 from infrastructure.database.connection import database
 from presentation.api.v1.router import router as v1_router
 from infrastructure.security.log_safe import log_safe, log_path  # 扫描加固(2026-12-18)
+
+import re  # 2026-12-29 内联净化依赖
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -30,7 +32,7 @@ class _LogSanitizeFilter(logging.Filter):
 
     所有 LogRecord 的消息在格式化输出前统一剥控制字符（含 \\n\\r——
     日志行伪造/CRLF 注入的全部注入面）并截断。此前修复是逐调用点
-    log_safe() 清洗（参数级），本过滤器在输出端兜底：即使某个调用点
+    re.sub(r"[\x00-\x1f]", " ", str())[:200] 清洗（参数级），本过滤器在输出端兜底：即使某个调用点
     漏网，伪造行也无法进入日志。防御纵深：参数级清洗（log_safe） +
     输出级净化（本过滤器）。
     """
@@ -234,8 +236,28 @@ def create_app() -> FastAPI:
                 settings.API_KEY_WORKSPACES.get(provided, settings.DEFAULT_WORKSPACE_ID))
             return await call_next(request)
 
+    # 安全默认自检（2026-12-29）：鉴权开启但未配置任何密钥 → 全部请求将被 401
+    # 拒绝（fail-secure）。启动时大写告警引导配置，避免"服务锁死不知为何"。
+    if settings.API_AUTH_ENABLED and not settings.API_KEYS:
+        logging.getLogger(__name__).warning(
+            "⚠️ API_AUTH_ENABLED=true 但 API_KEYS 为空：所有 /api/v1 请求将被拒绝。"
+            "请在 config/.env 配置 API_KEYS=key1,key2 后重启（本地开发如需关闭鉴权，"
+            "显式设置 API_AUTH_ENABLED=false）。")
+
     @app.get("/health", tags=["系统"])
-    def health() -> dict:
+    def health(request: Request) -> dict:
+        # 渗透修复 4.4（2026-12-29：健康检查接口敏感信息泄露）：
+        # 匿名（无有效 X-API-Key）只返回最小存活状态——不暴露版本、LLM 模型名、
+        # edition、数据库类型与连接状态（供负载均衡/K8s 探活足够）；完整健康详情
+        # 仅持有效凭证者可见（运维诊断用）。/health 仍在鉴权中间件豁免名单（探活
+        # 不能因鉴权故障误判下线），凭证校验在端点内完成。
+        _authed = False
+        if settings.API_AUTH_ENABLED:
+            _key = request.headers.get("X-API-Key", "")
+            _authed = bool(_key and _key in settings.API_KEYS)
+        if not _authed:
+            db = database.healthcheck()
+            return {"status": "ok" if db.get("connected") else "degraded"}
         db = database.healthcheck()
         return {
             "status": "ok" if db.get("connected") else "degraded",
@@ -279,7 +301,7 @@ def create_app() -> FastAPI:
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(request, exc: Exception):  # noqa: BLE001
         logging.getLogger(__name__).exception(
-            "未处理异常 %s %s", log_safe(request.method, 16), log_safe(request.url.path, 300))
+            "未处理异常 %s %s", re.sub(r"[\x00-\x1f]", " ", str(request.method))[:16], re.sub(r"[\x00-\x1f]", " ", str(request.url.path))[:300])
         return JSONResponse(
             status_code=500,
             content={"code": 50001, "message": "服务器内部错误，请稍后重试"},

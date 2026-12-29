@@ -128,8 +128,11 @@ def main():
     m["fn_samples"] = [s[:120] for g, p, s in triples if g and not p][:8]
     print(json.dumps({k: v for k, v in m.items() if not k.endswith("_samples")},
                      ensure_ascii=False, indent=1))
-    Path(f"/tmp/def_eval_{m['mode']}{('_' + a.tag) if a.tag else ''}.json").write_text(
-        json.dumps(m, ensure_ascii=False, indent=1), encoding="utf-8")
+    # 2026-12-29 复扫根治：落盘改走白名单安全写（输出目录）
+    from infrastructure.security.safe_io import safe_write_text
+    _out = f"output/def_eval_{m['mode']}{('_' + a.tag) if a.tag else ''}.json"
+    safe_write_text(_out, json.dumps(m, ensure_ascii=False, indent=1))
+    print("已落盘 " + _out)
     print("已落盘 /tmp/def_eval_%s.json" % m["mode"])
 
 

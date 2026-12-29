@@ -33,6 +33,8 @@ from infrastructure.security.safe_io import resolve_safe_path  # 扫描加固(20
 import numpy as np
 from infrastructure.security.log_safe import log_safe, log_path  # 扫描加固(2026-12-18)
 
+import re  # 2026-12-29 内联净化依赖
+
 logger = logging.getLogger(__name__)
 
 # ---- 路径（可由环境变量覆盖；默认 PROJECT_ROOT 相对，项目自包含）----
@@ -109,7 +111,7 @@ class CLCRetriever:
                 enc = SentenceTransformer(enc_path, device=device)
                 cls._ENCODERS[enc_path] = enc
                 logger.info("encoder 加载共享缓存：%s device=%s dim=%d",
-                            log_path(enc_path), log_safe(device, 20),
+                            re.sub(r"[\x00-\x1f]", " ", os.path.basename(str(enc_path)))[:200], re.sub(r"[\x00-\x1f]", " ", str(device))[:20],
                             enc.get_sentence_embedding_dimension())
             return enc
 
@@ -128,7 +130,7 @@ class CLCRetriever:
             self._meta = json.load(f)
         self._code_index = {e["clc_code"]: e for e in self._meta}
         self._code_set = set(self._code_index.keys())
-        logger.info("CLC 元数据加载：%d 条（来源 %s）", len(self._meta), log_path(self._meta_file))
+        logger.info("CLC 元数据加载：%d 条（来源 %s）", len(self._meta), re.sub(r"[\x00-\x1f]", " ", os.path.basename(str(self._meta_file)))[:200])
 
         # 2. 选择向量源 + 对应编码器（优先 large fullpath 变体）
         #    fullpath 编码了层级路径（如 "T 工业技术 > TM 电工技术 > TM7 输配电工程"），
@@ -151,7 +153,7 @@ class CLCRetriever:
         logger.info("CLC 向量加载：%s shape=%s 编码器=%s",
                     log_path(large_vec if self._encoder_name.startswith("bge-large")
                              else self._small_vectors),
-                    log_safe(self._encoder_name, 40),
+                    re.sub(r"[\x00-\x1f]", " ", str(self._encoder_name))[:40],
                     self._vectors.shape, self._encoder_name)
 
         # 3. 编码器（类级共享缓存，避免无 GPU 环境启动报错）
@@ -183,7 +185,7 @@ class CLCRetriever:
                 )
             logger.info("bge-m3 跨语言索引就绪：shape=%s dim=%d（来源 %s）",
                         self._m3_vectors.shape, self._m3_vectors.shape[1],
-                        log_path(self._m3_dir))
+                        re.sub(r"[\x00-\x1f]", " ", os.path.basename(str(self._m3_dir)))[:200])
             self._m3_loaded = True
 
     # ------------------------------------------------------------------ #

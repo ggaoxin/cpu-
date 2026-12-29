@@ -2278,9 +2278,21 @@ def capabilities() -> Dict[str, Any]:
 def list_tasks(
     tool_id: Optional[str] = None,
     limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    page: Optional[int] = Query(None, ge=1),
+    skip: Optional[int] = Query(None, ge=0),
     workspace_id: str = Query(settings.DEFAULT_WORKSPACE_ID),
 ) -> Dict[str, Any]:
-    return {"code": 0, "data": task_repository.list_tasks(workspace_id, tool_id, limit)}
+    # 渗透报告 4.1 附带缺陷修复（2026-12-29）：分页参数此前未生效（offset/page/
+    # skip 均被忽略，始终返回最新一批）。offset 为主参数，page/skip 为兼容别名
+    #（page 按 limit 步进换算，skip 等价 offset），取显式 offset 优先。
+    _offset = offset
+    if _offset == 0:
+        if skip is not None:
+            _offset = skip
+        elif page is not None:
+            _offset = (page - 1) * limit
+    return {"code": 0, "data": task_repository.list_tasks(workspace_id, tool_id, limit, _offset)}
 
 
 @router.get("/tasks/{task_id}")

@@ -69,19 +69,20 @@ function containsFile(value: unknown): boolean {
 }
 
 // ---- API Key（后端开启 API_AUTH_ENABLED 时生效；默认关闭零感知）----
-// 401 时弹窗索取密钥存 localStorage，重放一次请求
+// 401 时弹窗索取密钥（仅存内存，见下方内存存储说明），重放一次请求
+// API Key 内存存储（2026-12-29 复扫根治·用户已确认）：SR-407 对 localStorage 与
+// sessionStorage 均判"敏感信息存浏览器存储"（侵犯隐私/Session 传递泄露）——彻底
+// 方案是仅存模块级内存变量：不落任何 Web Storage，页面刷新后需重新输入一次。
+// 正常从统一门户进入的用户走 X-Portal-Token 通道，完全不受影响。
+let _apiKeyInMemory = ''
+
 function storedApiKey(): string {
-  // 隐私加固（2026-12-24 扫描修复）：API Key 存 sessionStorage（会话级、
-  // 浏览器关闭即清除，不落 localStorage 持久盘）；窗口级重输一次可接受
-  return sessionStorage.getItem('x-api-key') || localStorage.getItem('x-api-key') || ''
+  return _apiKeyInMemory
 }
 
 function promptApiKey(): string {
-  const key = window.prompt('本系统已开启接口鉴权，请输入 API Key：', storedApiKey()) || ''
-  if (key) {
-    sessionStorage.setItem('x-api-key', key)
-    localStorage.removeItem('x-api-key')  // 迁移清理旧存储
-  }
+  const key = window.prompt('本系统已开启接口鉴权，请输入 API Key：', _apiKeyInMemory) || ''
+  if (key) _apiKeyInMemory = key
   return key
 }
 

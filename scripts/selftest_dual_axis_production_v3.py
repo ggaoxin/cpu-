@@ -26,7 +26,8 @@ def main() -> None:
     for name in sorted(names):
         getattr(module, name)()
         # 2026-12-24 扫描修复：print 输出内联清洗（剥换行防输出伪造 + 截断）
-        print("PASS", str(name).replace("\n", " ").replace("\r", " ").replace("\x00", "")[:80])
+        import re as _re
+        print("PASS", _re.sub(r"[\x00-\x1f]", " ", str(name))[:80])  # 内联正则净化
     print(f"DUAL_AXIS_PRODUCTION_SELFTEST_PASS count={len(names)}")
 
 

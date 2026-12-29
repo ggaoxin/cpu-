@@ -21,6 +21,8 @@ from training.rule_engine import reassemble_spans, repair_span_verbatim, verify_
 from training.rule_lib import RuleLib
 from infrastructure.security.log_safe import log_safe  # 扫描加固(2026-12-18)
 
+import os  # 2026-12-29 内联净化依赖
+
 logger = logging.getLogger(__name__)
 
 # LLM 摘录标点修复（2026-11-30 用户实测：GLM 偶发丢摘录中的逗号——"本文从
@@ -67,7 +69,7 @@ def _call_llm(abstract: str, rule_lib: RuleLib, temperature: float, client=None,
             spans[m] = str(v).strip() if v else ""
         if any(spans.values()):
             break
-        logger.warning("GLM 返回全空语步（attempt %d/2），原始结构片段：%s", attempt + 1, log_safe(data, 300))
+        logger.warning("GLM 返回全空语步（attempt %d/2），原始结构片段：%s", attempt + 1, re.sub(r"[\x00-\x1f]", " ", str(data))[:300])
     # LLM 自评的语步级置信度（含判空确信度），作为梯度置信度的基础分，替代固定 0.70
     llm_conf = data.get("move_confidence", {}) if isinstance(data, dict) else {}
     if not isinstance(llm_conf, dict):

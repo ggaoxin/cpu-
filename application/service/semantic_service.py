@@ -625,7 +625,7 @@ class SemanticApplicationService(ISemanticService):
             return result
 
         except Exception as exc:  # noqa: BLE001
-            logger.exception("功能点 [%s] 执行失败", log_safe(code, 64))
+            logger.exception("功能点 [%s] 执行失败", re.sub(r"[\x00-\x1f]", " ", str(code))[:64])
             result.success = False
             result.error = str(exc)
             return result
@@ -828,7 +828,7 @@ class SemanticApplicationService(ISemanticService):
                 return clc_retriever
         if resolved:
             logger.info("CLC _resolve code=%s 有资源但无用户 CLC 索引，用内置单例（resolved_keys=%s）",
-                        log_safe(code, 64), log_safe(list(resolved.keys()), 120))
+                        re.sub(r"[\x00-\x1f]", " ", str(code))[:64], log_safe(list(resolved.keys()), 120))
         return clc_retriever
 
     def _user_scope_retriever(self, request: SemanticRequest):
@@ -8380,7 +8380,7 @@ class SemanticApplicationService(ISemanticService):
             _n_before = len(out)
             out = self._dedupe_ner_entities(out)
             if len(out) < _n_before:
-                logger.info("ner 去重: %d → %d 实体 (code=%s)", _n_before, len(out), log_safe(code, 64))
+                logger.info("ner 去重: %d → %d 实体 (code=%s)", _n_before, len(out), re.sub(r"[\x00-\x1f]", " ", str(code))[:64])
 
         # 填充语境片段：用实体 start/end 在送入 LLM 的文本中截取所在句子，供前端
         # "语境片段"/"关联上下文"列展示（GLM output_schema 未含 context 字段）

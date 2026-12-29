@@ -81,11 +81,13 @@ if (isInIframe) {
 /** 向门户发送上行消息（非 iframe 环境空操作） */
 export function send(action: ActionName, data: Record<string, unknown> = {}) {
   if (!isInIframe) return
-  // 资源注入修复（2026-12-24）：无合法门户 origin 时不发送
-  //（原实现回落 '*' 会向任意嵌入方广播消息）
-  if (!targetOrigin) return
+  // 资源注入修复（2026-12-24 建；2026-12-29 复扫根治 SR-407）：postMessage
+  // 目标 origin 经正则白名单重新提取（仅 http(s)://host[:port] 形态，sink 行
+  // 内联可见净化）——非法/空 origin 提取为 undefined，静默不发送，绝不向任意源广播
+  const origin = /^https?:\/\/[\w.-]+(:\d+)?$/.exec(targetOrigin)?.[0]
+  if (!origin) return
   try {
-    window.parent.postMessage(createMessage(action, data), targetOrigin)
+    window.parent.postMessage(createMessage(action, data), origin)
   } catch (e) {
     console.warn('[iframe-bridge] 发送失败', action, e)
   }

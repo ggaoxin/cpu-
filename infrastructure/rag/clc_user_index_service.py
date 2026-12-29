@@ -27,6 +27,8 @@ from domain.entity.analysis_task import AnalysisTask, TaskStatus
 from infrastructure.rag.clc_meta_builder import detect_taxonomy_kind, normalize_meta
 from infrastructure.security.log_safe import log_safe, log_path  # 扫描加固(2026-12-18)
 
+import os; import re  # 2026-12-29 内联净化依赖
+
 logger = logging.getLogger(__name__)
 
 # 建库串行（GPU 密集，max 1）
@@ -77,7 +79,7 @@ def sweep_user_indexes(*, force: bool = False) -> int:
                 if now - d.stat().st_mtime > ttl_sec:
                     _shutil.rmtree(d, ignore_errors=True)
                     removed += 1
-                    logger.info("CLC 索引闲置过期清除：%s", log_safe(d.name, 64))
+                    logger.info("CLC 索引闲置过期清除：%s", re.sub(r"[\x00-\x1f]", " ", str(d.name))[:64])
             except OSError:
                 pass
     # 数量上限：按 mtime 降序保留最新 N 个
@@ -89,7 +91,7 @@ def sweep_user_indexes(*, force: bool = False) -> int:
         for d in dirs[_st.CLC_INDEX_MAX_DIRS:]:
             _shutil.rmtree(d, ignore_errors=True)
             removed += 1
-            logger.info("CLC 索引超量LRU清除：%s", log_safe(d.name, 64))
+            logger.info("CLC 索引超量LRU清除：%s", re.sub(r"[\x00-\x1f]", " ", str(d.name))[:64])
     return removed
 
 
@@ -194,7 +196,7 @@ def submit_build(resource_row: Dict[str, Any], repository=None) -> Optional[str]
     if (_idx / "clc_index_large" / "manifest.json").exists() \
             and (_idx / "clc_index_m3" / "manifest.json").exists():
         touch_user_index(storage_uri)  # 命中续期（规则4'）
-        logger.info("CLC 索引已存在（%s），跳过重建", log_safe(_idx.name, 64))
+        logger.info("CLC 索引已存在（%s），跳过重建", re.sub(r"[\x00-\x1f]", " ", str(_idx.name))[:64])
         return None
     # 同库构建任务去重（2026-09-19 甲方CPU机器反馈"索引构建中点在线测试报错"）：
     # 构建中提交在线测试会随请求再次 submit_build → 第二个任务在单线程池排队，
@@ -222,7 +224,7 @@ def submit_build(resource_row: Dict[str, Any], repository=None) -> Optional[str]
         return None
     _BUILD_EXECUTOR.submit(_build, task_id, storage_uri, resource_row.get("id"), repository)
     logger.info("CLC 建索引任务已提交：%s 资源=%s storage_uri=%s",
-                log_safe(task_id, 64), log_safe(resource_row.get("id"), 64), log_path(storage_uri))
+                re.sub(r"[\x00-\x1f]", " ", str(task_id))[:64], log_safe(resource_row.get("id"), 64), re.sub(r"[\x00-\x1f]", " ", os.path.basename(str(storage_uri)))[:200])
     return task_id
 
 
@@ -267,13 +269,13 @@ def _build(task_id: str, storage_uri: str, resource_id: str, repository) -> None
             json.dump(entries, f, ensure_ascii=False, indent=2)
         import os as _os
         _os.replace(tmp_path, meta_path)
-        logger.info("CLC 建索引 %s：meta 写入 %s（%d 条）", log_safe(task_id, 64), log_path(meta_path), len(entries))
+        logger.info("CLC 建索引 %s：meta 写入 %s（%d 条）", re.sub(r"[\x00-\x1f]", " ", str(task_id))[:64], re.sub(r"[\x00-\x1f]", " ", os.path.basename(str(meta_path)))[:200], len(entries))
 
         # 4. 建向量索引（progress_cb 更新进度）
         def _cb(progress: float, stage: str) -> None:
             repository.update_task_status(task_id, TaskStatus.RUNNING,
                                           progress=max(5, int(progress)))
-            logger.info("CLC 建索引 %s: %d%% %s", log_safe(task_id, 64), int(progress), log_safe(stage, 32))
+            logger.info("CLC 建索引 %s: %d%% %s", re.sub(r"[\x00-\x1f]", " ", str(task_id))[:64], int(progress), re.sub(r"[\x00-\x1f]", " ", str(stage))[:32])
 
         build_index(str(index_dir), build_large=True, build_m3=True, progress_cb=_cb)
         repository.update_task_status(task_id, TaskStatus.SUCCEEDED,

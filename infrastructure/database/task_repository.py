@@ -132,14 +132,19 @@ class DatabaseTaskRepository(ITaskRepository):
             row = session.fetchone("SELECT * FROM analysis_tasks WHERE id=?", (task_id,))
         return self._task_row(row) if row else None
 
-    def list_tasks(self, workspace_id: str, tool_id: Optional[str] = None, limit: int = 50) -> List[Dict[str, Any]]:
+    def list_tasks(self, workspace_id: str, tool_id: Optional[str] = None, limit: int = 50,
+                   offset: int = 0) -> List[Dict[str, Any]]:
+        # 渗透报告 4.1 附带缺陷修复（2026-12-29）：offset/page/skip 分页参数
+        # 此前未生效（limit 固定返回最新一批，翻页拿不到更深数据）。统一支持
+        # offset 偏移（控制器层把 page/skip 别名归一到 offset），SQL 加 OFFSET。
         sql = "SELECT * FROM analysis_tasks WHERE workspace_id=? AND archived_at IS NULL"
         values: list[Any] = [workspace_id]
         if tool_id:
             sql += " AND tool_id=?"
             values.append(tool_id)
-        sql += " ORDER BY created_at DESC LIMIT ?"
+        sql += " ORDER BY created_at DESC LIMIT ? OFFSET ?"
         values.append(max(1, min(int(limit), 200)))
+        values.append(max(0, int(offset)))
         with self.db.session() as session:
             rows = session.fetchall(sql, values)
         summaries = [self._task_row(row) for row in rows]

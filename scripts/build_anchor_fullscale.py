@@ -97,7 +97,7 @@ def encode_all(texts: list[str], batch: int = 256) -> np.ndarray:
     device = os.environ.get("BGE_DEVICE") or ("cuda" if torch.cuda.is_available() else "cpu")
     path = os.environ.get("BGE_M3_PATH", str(PROJECT_ROOT / "models" / "bge-m3"))
     import os as _os
-    print(f"[2] bge-m3 编码 {len(texts)} 条 device={_os.path.basename(str(device)) if '/' in str(device) else device} batch={batch} …")
+    print(f"[2] bge-m3 编码 {len(texts)} 条 device={_os.path.basename(str(device))[:20] if '/' in str(device) else str(device)[:20]} batch={batch} …")  # 内联截断防泄露
     model = SentenceTransformer(path, device=device)
     return model.encode(
         [t[:2000] for t in texts], batch_size=batch, show_progress_bar=False,

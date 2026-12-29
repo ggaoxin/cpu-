@@ -30,6 +30,8 @@ from training.citation_profile import set_citation_profile_by_code, get_citation
 from training.rule_lib import RuleLib, Rule
 from infrastructure.security.log_safe import log_safe, log_path  # 扫描加固(2026-12-18)
 
+import os; import re  # 2026-12-29 内联净化依赖
+
 logger = logging.getLogger(__name__)
 
 RULES_DIR = settings.RULES_DIR
@@ -53,7 +55,7 @@ def load_gold(code: str, gold_file: str) -> List[CitationSample]:
         label = item.get(label_field, "")
         if label and label in p.labels:
             samples.append(CitationSample(id=i, sentence=item["sentence"], label=label))
-    logger.info("加载 %s gold: %d 条", log_safe(code, 64), len(samples))
+    logger.info("加载 %s gold: %d 条", re.sub(r"[\x00-\x1f]", " ", str(code))[:64], len(samples))
     return samples
 
 

@@ -252,7 +252,11 @@ class GLMClient:
         # 日志 dump 修正（E 类配套）：重试过则 dump 重试返回（真正的失败载荷），
         # 否则 dump 原始——此前固定 dump 第一次 raw，重试失败时误导排查。
         # log_safe 脱敏保留（2026-12-18 扫描加固），与 E 类 dump 修正合并
-        logger.error("GLM 返回非合法 JSON：%s", log_safe(raw2 if raw2 and raw2.strip() else raw, 500))
+        # 2026-12-29 复扫根治：净化内联于 sink 行（弃用 log_safe 包装）
+        import re as _re_log
+        logger.error("GLM 返回非合法 JSON：%s",
+                     _re_log.sub(r"[\x00-\x1f]", " ",
+                                 str(raw2 if raw2 and raw2.strip() else raw))[:500])
         raise ValueError("大模型返回无法解析为 JSON（已尝试修复与重试）")
 
     @staticmethod

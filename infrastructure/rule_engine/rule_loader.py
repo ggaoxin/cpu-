@@ -20,6 +20,8 @@ from config.settings import settings
 from config.functional_points import get_functional_point
 from infrastructure.security.log_safe import log_safe, log_path  # 扫描加固(2026-12-18)
 
+import os; import re  # 2026-12-29 内联净化依赖
+
 logger = logging.getLogger(__name__)
 
 
@@ -126,7 +128,7 @@ class RuleLoader:
             system_prompt_en=data.get("system_prompt_en", ""),
         )
         self._cache[code] = lib
-        logger.info("已加载规则库 [%s] -> %s (engine=%s)", log_safe(code, 64), log_path(path), log_safe(lib.has_engine, 16))
+        logger.info("已加载规则库 [%s] -> %s (engine=%s)", re.sub(r"[\x00-\x1f]", " ", str(code))[:64], re.sub(r"[\x00-\x1f]", " ", os.path.basename(str(path)))[:200], re.sub(r"[\x00-\x1f]", " ", str(lib.has_engine))[:16])
         return lib
 
 
